@@ -69,3 +69,7 @@ pip-log.txt
 
 # Patent proof document uploads (runtime data, not source)
 documents/patents/
+
+# Word documents
+*.doc
+*.docx

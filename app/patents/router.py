@@ -6,11 +6,12 @@ its owner (or an admin), and only while it's in DRAFT or REJECTED
 status — once submitted, it's locked until the admin acts on it.
 """
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from pathlib import Path
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 import uuid
+from app.core.audit_service import record_audit_log
 from app.core.database import get_db
 from app.auth.dependencies import get_current_user
 from app.auth.models import User
@@ -47,6 +48,7 @@ async def _get_owned_patent(patent_id: int, user: User, db: AsyncSession) -> Pat
 @router.post("", response_model=PatentOut, status_code=status.HTTP_201_CREATED)
 async def create_patent(
     body: PatentCreate,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -58,6 +60,16 @@ async def create_patent(
         status=PatentStatus.DRAFT,
     )
     db.add(patent)
+    await db.flush()
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="create",
+        detail=f"Created draft patent '{patent.title}'.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -138,6 +150,7 @@ async def get_patent(
 async def update_patent(
     patent_id: int,
     body: PatentUpdate,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -153,6 +166,15 @@ async def update_patent(
     for field, value in updates.items():
         setattr(patent, field, value)
 
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="update",
+        detail=f"Updated patent #{patent.id} fields: {', '.join(sorted(updates.keys())) or 'none'}.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -161,6 +183,7 @@ async def update_patent(
 @router.post("/{patent_id}/upload-document", response_model=PatentOut)
 async def upload_proof_document(
     patent_id: int,
+    request: Request,
     file: UploadFile = File(
         ...,
         description="Patent proof document — PDF only, maximum 10 MB.",
@@ -220,6 +243,16 @@ async def upload_proof_document(
         size_bytes=len(content),
     )
     db.add(doc)
+    await db.flush()
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=doc.id,
+        action="upload",
+        detail=f"Uploaded patent_proof '{original_filename}' for patent #{patent.id}.",
+        request=request,
+    )
 
     await db.commit()
     await db.refresh(patent)
@@ -264,6 +297,7 @@ async def list_patent_documents(
 async def delete_patent_document(
     patent_id: int,
     doc_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
@@ -298,6 +332,15 @@ async def delete_patent_document(
     latest = remaining.scalars().first()
     patent.proof_document_url = latest.storage_url if latest else None
 
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=doc_id,
+        action="delete",
+        detail=f"Deleted proof document '{doc.file_name}' from patent #{patent_id}.",
+        request=request,
+    )
     await db.commit()
 
 
@@ -305,6 +348,7 @@ async def delete_patent_document(
 async def submit_for_verification(
     patent_id: int,
     body: PatentSubmitForVerification,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -336,6 +380,15 @@ async def submit_for_verification(
     patent.status = PatentStatus.PENDING_VERIFICATION
     patent.rejection_reason = None
 
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="submit",
+        detail=f"Submitted patent #{patent.id} ('{patent.title}') for admin verification.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -345,6 +398,7 @@ async def submit_for_verification(
 @router.delete("/{patent_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_patent(
     patent_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
@@ -354,5 +408,14 @@ async def delete_patent(
             status.HTTP_409_CONFLICT,
             f"Cannot delete a patent in '{patent.status.value}' status",
         )
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="delete",
+        detail=f"Deleted patent #{patent.id} ('{patent.title}').",
+        request=request,
+    )
     await db.delete(patent)
     await db.commit()

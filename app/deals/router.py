@@ -8,8 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
-from app.core.audit_models import AuditLog
+from app.core.audit_router import AuditLogOut, get_deal_audit_logs
+from app.core.audit_service import record_audit_log
 from app.core.database import get_db
+from app.deals.esign_router import build_esign_out
 from app.deals.service import (
     get_nda_document,
     get_nda_signer_ids,
@@ -19,8 +21,12 @@ from app.deals.service import (
 from app.patents.exchange_models import (
     Deal,
     DealStatus,
+    DocRequestStatus,
     Document,
+    DocumentRequest,
     DocumentType,
+    ESignRequest,
+    ESignStatus,
     Signature,
     SignatureStatus,
 )
@@ -29,6 +35,10 @@ from app.patents.exchange_schemas import (
     DealDetailOut,
     DealDocumentOut,
     DealSummaryOut,
+    DocRequestCreate,
+    DocRequestOut,
+    DocRequestRespond,
+    ESignRequestOut,
 )
 from app.patents.models import Patent, PatentStatus
 
@@ -49,9 +59,7 @@ async def _get_authorized_deal(
     return deal
 
 
-async def _deal_summary(
-    deal: Deal, db: AsyncSession
-) -> dict:
+async def _deal_summary(deal: Deal, db: AsyncSession) -> dict:
     patent = await db.get(Patent, deal.patent_id)
     nda = await get_nda_document(db, deal.id)
     signer_ids = (
@@ -84,6 +92,37 @@ def _document_metadata(document: Document, deal_id: int) -> dict:
         "size_bytes": document.size_bytes,
         "created_at": document.created_at,
         "download_url": f"/deals/{deal_id}/documents/{document.id}/download",
+    }
+
+
+async def _serialize_doc_request(
+    req: DocumentRequest,
+    deal_id: int,
+    db: AsyncSession,
+) -> dict:
+    requester = await db.get(User, req.requester_id)
+    fulfilled_doc = (
+        await db.get(Document, req.fulfilled_document_id)
+        if req.fulfilled_document_id is not None
+        else None
+    )
+    return {
+        "id": req.id,
+        "deal_id": req.deal_id,
+        "requester_id": req.requester_id,
+        "requester_email": requester.email if requester else None,
+        "description": req.description,
+        "requested_doc_type": req.requested_doc_type,
+        "status": req.status,
+        "declined_reason": req.declined_reason,
+        "fulfilled_document_id": req.fulfilled_document_id,
+        "fulfilled_document": (
+            _document_metadata(fulfilled_doc, deal_id)
+            if fulfilled_doc is not None
+            else None
+        ),
+        "created_at": req.created_at,
+        "updated_at": req.updated_at,
     }
 
 
@@ -139,17 +178,14 @@ async def express_interest(
     )
     db.add(deal)
     await db.flush()
-    db.add(
-        AuditLog(
-            actor_id=user.id,
-            resource_type="deal",
-            resource_id=deal.id,
-            action="express_interest",
-            outcome="success",
-            detail=f"Organisation expressed interest in patent {patent.id}.",
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
-        )
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="deal",
+        resource_id=deal.id,
+        action="express_interest",
+        detail=f"Organisation expressed interest in patent {patent.id}.",
+        request=request,
     )
     await db.commit()
     await db.refresh(deal)
@@ -197,8 +233,8 @@ async def sign_nda(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Only deal parties can sign the NDA."
         )
-    if deal.status == DealStatus.CANCELLED:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This deal has been cancelled.")
+    if deal.status in {DealStatus.CANCELLED, DealStatus.COMPLETED}:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"This deal is already {deal.status.value}.")
 
     nda = await get_nda_document(db, deal.id)
     if nda is None:
@@ -243,21 +279,30 @@ async def sign_nda(
 
     await db.flush()
     signer_ids = await get_nda_signer_ids(db, deal.id, nda.id)
-    if {deal.seller_id, deal.buyer_id}.issubset(signer_ids):
+    nda_now_complete = {deal.seller_id, deal.buyer_id}.issubset(signer_ids)
+    if nda_now_complete and deal.status == DealStatus.INITIATED:
         deal.status = DealStatus.NEGOTIATING
 
-    db.add(
-        AuditLog(
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="deal",
+        resource_id=deal.id,
+        action="sign_nda",
+        detail=f"Signed NDA document {nda.id}; SHA-256 {document_hash}.",
+        request=request,
+    )
+    if nda_now_complete:
+        record_audit_log(
+            db,
             actor_id=user.id,
             resource_type="deal",
             resource_id=deal.id,
-            action="sign_nda",
-            outcome="success",
-            detail=f"Signed NDA document {nda.id}; SHA-256 {document_hash}.",
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
+            action="nda_complete",
+            detail=f"Both parties signed NDA; deal #{deal.id} unlocked document sharing and moved to NEGOTIATING.",
+            request=request,
         )
-    )
+
     await db.commit()
     await db.refresh(deal)
     summary = await _deal_summary(deal, db)
@@ -273,18 +318,18 @@ async def list_deal_documents(
 ) -> list[dict]:
     deal = await _get_authorized_deal(deal_id, user, db)
     nda = await get_nda_document(db, deal.id)
-    if nda is None:
-        return []
 
     if await has_completed_nda(db, deal) and deal.status != DealStatus.CANCELLED:
         query = select(Document).where(
             or_(Document.deal_id == deal.id, Document.patent_id == deal.patent_id)
         )
-    else:
+    elif nda is not None:
         query = select(Document).where(
             Document.deal_id == deal.id,
             Document.doc_type == DocumentType.NDA,
         )
+    else:
+        return []
 
     result = await db.execute(query.order_by(Document.created_at.asc()))
     return [_document_metadata(doc, deal.id) for doc in result.scalars().all()]
@@ -294,6 +339,7 @@ async def list_deal_documents(
 async def download_deal_document(
     deal_id: int,
     document_id: int,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> FileResponse:
@@ -322,8 +368,274 @@ async def download_deal_document(
     path = resolve_document_path(document.storage_url)
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Document is unavailable.")
+
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=document.id,
+        action="download",
+        detail=f"Downloaded '{document.file_name}' ({document.doc_type.value}) via deal #{deal.id}.",
+        request=request,
+    )
+    await db.commit()
+
     return FileResponse(
         path,
         media_type=document.mime_type,
         filename=document.file_name,
     )
+
+
+# ===========================================================================
+# Document Requests  — buyer requests a document; seller approves/declines
+# ===========================================================================
+
+
+@router.post(
+    "/{deal_id}/document-requests",
+    response_model=DocRequestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_document_request(
+    deal_id: int,
+    body: DocRequestCreate,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Buyer (organisation) requests a specific document from the seller.
+    Only allowed after NDA is fully signed and while the deal is open.
+    """
+    deal = await _get_authorized_deal(deal_id, user, db)
+
+    if user.id != deal.buyer_id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Only the buyer can request documents.",
+        )
+    if deal.status in {DealStatus.CANCELLED, DealStatus.COMPLETED}:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Cannot request documents on a {deal.status.value} deal.",
+        )
+    if not await has_completed_nda(db, deal):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Both parties must sign the NDA before requesting documents.",
+        )
+
+    doc_req = DocumentRequest(
+        deal_id=deal.id,
+        requester_id=user.id,
+        description=body.description.strip(),
+        requested_doc_type=body.requested_doc_type,
+        status=DocRequestStatus.PENDING,
+    )
+    db.add(doc_req)
+    await db.flush()
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document_request",
+        resource_id=doc_req.id,
+        action="create",
+        detail=f"Buyer requested document for deal #{deal.id}: {doc_req.description[:120]}",
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(doc_req)
+    return await _serialize_doc_request(doc_req, deal.id, db)
+
+
+@router.get(
+    "/{deal_id}/document-requests",
+    response_model=list[DocRequestOut],
+)
+async def list_document_requests(
+    deal_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """List all document requests for a deal (visible to both parties + admin)."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    result = await db.execute(
+        select(DocumentRequest)
+        .where(DocumentRequest.deal_id == deal.id)
+        .order_by(DocumentRequest.created_at.asc())
+    )
+    return [
+        await _serialize_doc_request(req, deal.id, db)
+        for req in result.scalars().all()
+    ]
+
+
+@router.patch(
+    "/{deal_id}/document-requests/{req_id}/respond",
+    response_model=DocRequestOut,
+)
+async def respond_to_document_request(
+    deal_id: int,
+    req_id: int,
+    body: DocRequestRespond,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """
+    Seller approves (by linking an uploaded deal Document) or declines the request.
+    Admin can also respond on behalf of the seller.
+    """
+    deal = await _get_authorized_deal(deal_id, user, db)
+
+    if user.id != deal.seller_id and user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Only the seller or an admin can respond to document requests.",
+        )
+    if deal.status in {DealStatus.CANCELLED, DealStatus.COMPLETED}:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Deal is already {deal.status.value}.",
+        )
+    if not await has_completed_nda(db, deal):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Both parties must sign the NDA before sharing requested documents.",
+        )
+
+    result = await db.execute(
+        select(DocumentRequest).where(
+            DocumentRequest.id == req_id,
+            DocumentRequest.deal_id == deal.id,
+        )
+    )
+    doc_req: DocumentRequest | None = result.scalars().first()
+    if doc_req is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document request not found.")
+    if doc_req.status != DocRequestStatus.PENDING:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Request already {doc_req.status.value}.",
+        )
+
+    role_label = "seller" if user.id == deal.seller_id else "admin"
+    if body.action == "approve":
+        if body.fulfilled_document_id is None:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "fulfilled_document_id is required when approving.",
+            )
+        fulfil_doc = await db.get(Document, body.fulfilled_document_id)
+        if fulfil_doc is None or (
+            fulfil_doc.deal_id != deal.id and fulfil_doc.patent_id != deal.patent_id
+        ):
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                "Document not found or not attached to this deal.",
+            )
+        if fulfil_doc.doc_type == DocumentType.NDA:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Cannot fulfill a document request with the NDA itself.",
+            )
+        doc_req.fulfilled_document_id = body.fulfilled_document_id
+        doc_req.status = DocRequestStatus.APPROVED
+        detail = (
+            f"Request #{doc_req.id} approved by {role_label} with document "
+            f"#{fulfil_doc.id} ('{fulfil_doc.file_name}')."
+        )
+    else:
+        reason = body.declined_reason.strip() if body.declined_reason else None
+        doc_req.declined_reason = reason
+        doc_req.status = DocRequestStatus.DECLINED
+        detail = f"Request #{doc_req.id} declined by {role_label}." + (
+            f" Reason: {reason}" if reason else ""
+        )
+
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document_request",
+        resource_id=doc_req.id,
+        action=body.action,
+        detail=detail,
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(doc_req)
+    return await _serialize_doc_request(doc_req, deal.id, db)
+
+
+# ===========================================================================
+# Deal E-Sign listing (parties + admin) & Deal cancellation & Audit Trail
+# ===========================================================================
+
+
+@router.get("/{deal_id}/esign-requests", response_model=list[ESignRequestOut])
+async def list_deal_esign_requests(
+    deal_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """List e-sign requests for a deal (visible to seller, buyer, and admin)."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    result = await db.execute(
+        select(ESignRequest)
+        .where(ESignRequest.deal_id == deal.id)
+        .order_by(ESignRequest.created_at.asc())
+    )
+    return [await build_esign_out(e, db) for e in result.scalars().all()]
+
+
+@router.post("/{deal_id}/cancel", response_model=DealSummaryOut)
+async def cancel_deal(
+    deal_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Cancel an open deal (buyer, seller, or admin) before completion."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    if deal.status in {DealStatus.COMPLETED, DealStatus.CANCELLED}:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Cannot cancel a deal that is already '{deal.status.value}'.",
+        )
+
+    deal.status = DealStatus.CANCELLED
+    active_esigns = (
+        await db.execute(
+            select(ESignRequest).where(
+                ESignRequest.deal_id == deal.id,
+                ESignRequest.status.in_([ESignStatus.PENDING_ADMIN, ESignStatus.PENDING_PARTIES]),
+            )
+        )
+    ).scalars().all()
+    for esign in active_esigns:
+        esign.status = ESignStatus.CANCELLED
+
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="deal",
+        resource_id=deal.id,
+        action="cancel",
+        detail=f"Deal #{deal.id} cancelled by user #{user.id}.",
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(deal)
+    return await _deal_summary(deal, db)
+
+
+@router.get("/{deal_id}/audit-logs", response_model=list[AuditLogOut])
+async def list_deal_audit_logs(
+    deal_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """Chronological audit trail for all events belonging to a deal."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    return await get_deal_audit_logs(deal, db, is_admin=(user.role == UserRole.ADMIN))

@@ -102,62 +102,42 @@ async def semantic_search(
 
     # ── Semantic path ──────────────────────────────────────────────────────
     if query_vector is not None:
-        # Load all patent embeddings (not placeholder zero-vectors)
+        # Load embeddings joined to LISTED patents only so SOLD/inactive patents
+        # are excluded before top-k slicing.
         emb_result = await db.execute(
-            select(Embedding).where(
+            select(Embedding, Patent)
+            .join(Patent, Embedding.source_id == Patent.id)
+            .where(
                 Embedding.source_type == "patent",
                 Embedding.model_name != "placeholder-zero-1536",
-            )
-        )
-        embeddings: list[Embedding] = list(emb_result.scalars().all())
-
-        if not embeddings:
-            logger.info("No real embeddings found — falling back to keyword search")
-            return await _keyword_fallback(body.query, body.top_k, db)
-
-        # Score each embedding
-        scored: list[tuple[int, float]] = []
-        for emb in embeddings:
-            try:
-                vec: list[float] = json.loads(emb.vector_json)
-                score = _cosine_similarity(query_vector, vec)
-                scored.append((emb.source_id, score))
-            except Exception:
-                continue
-
-        # Sort by score descending, take top_k
-        scored.sort(key=lambda x: x[1], reverse=True)
-        top = scored[: body.top_k]
-
-        if not top:
-            return []
-
-        # Fetch the actual patent rows in order
-        patent_ids = [pid for pid, _ in top]
-        score_map = {pid: score for pid, score in top}
-
-        patent_result = await db.execute(
-            select(Patent).where(
-                Patent.id.in_(patent_ids),
                 Patent.status == PatentStatus.LISTED,
             )
         )
-        patents_by_id = {p.id: p for p in patent_result.scalars().all()}
+        rows = list(emb_result.all())
 
-        # Build results preserving similarity order, only LISTED patents
-        results: list[SemanticResult] = []
-        for pid in patent_ids:
-            patent = patents_by_id.get(pid)
-            if patent is None:
+        if not rows:
+            logger.info("No real embeddings found for listed patents — falling back to keyword search")
+            return await _keyword_fallback(body.query, body.top_k, db)
+
+        # Score each listed patent embedding
+        scored: list[tuple[Patent, float]] = []
+        for emb, patent in rows:
+            try:
+                vec: list[float] = json.loads(emb.vector_json)
+                score = _cosine_similarity(query_vector, vec)
+                scored.append((patent, score))
+            except Exception:
                 continue
-            results.append(
-                SemanticResult(
-                    patent=PatentPublicOut.model_validate(patent),
-                    score=round(score_map[pid], 4),
-                    search_type="semantic",
-                )
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return [
+            SemanticResult(
+                patent=PatentPublicOut.model_validate(patent),
+                score=round(score, 4),
+                search_type="semantic",
             )
-        return results
+            for patent, score in scored[: body.top_k]
+        ]
 
     # ── Keyword fallback ───────────────────────────────────────────────────
     return await _keyword_fallback(body.query, body.top_k, db)

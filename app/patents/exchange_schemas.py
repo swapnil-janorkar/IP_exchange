@@ -17,7 +17,9 @@ from app.core.validators import (
 )
 from app.patents.exchange_models import (
     DealStatus,
+    DocRequestStatus,
     DocumentType,
+    ESignStatus,
     SignatureStatus,
 )
 
@@ -166,3 +168,100 @@ class SignatureOut(BaseModel):
     rejection_reason: str | None
     signed_at: datetime | None
     created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Document Request schemas
+# ---------------------------------------------------------------------------
+
+
+class DocRequestCreate(BaseModel):
+    description: str = Field(..., min_length=5, max_length=1000)
+    requested_doc_type: DocumentType | None = None
+
+
+class DocRequestRespond(BaseModel):
+    action: str = Field(..., pattern="^(approve|decline)$")
+    declined_reason: str | None = Field(default=None, max_length=1000)
+    fulfilled_document_id: int | None = None
+
+
+class DocRequestOut(BaseModel):
+    id: int
+    deal_id: int
+    requester_id: int
+    requester_email: str | None = None
+    description: str
+    requested_doc_type: DocumentType | None
+    status: DocRequestStatus
+    declined_reason: str | None
+    fulfilled_document_id: int | None
+    fulfilled_document: DealDocumentOut | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# E-Sign & Deal Completion schemas
+# ---------------------------------------------------------------------------
+
+
+class ESignSignatureSummary(BaseModel):
+    signer_id: int
+    signer_email: str | None = None
+    status: SignatureStatus
+    document_hash: str | None = None
+    rejection_reason: str | None = None
+    signed_at: datetime | None = None
+
+
+class ESignRequestCreate(BaseModel):
+    document_id: int
+    admin_notes: str | None = Field(default=None, max_length=2000)
+
+
+class ESignInitiate(BaseModel):
+    admin_notes: str | None = Field(default=None, max_length=2000)
+
+
+class ESignReject(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+
+class ESignRequestOut(BaseModel):
+    id: int
+    deal_id: int
+    document_id: int
+    initiated_by: int
+    status: ESignStatus
+    admin_notes: str | None
+    initiated_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    signed_by: list[int] = []
+    rejected_by: list[int] = []
+    signatures: list[ESignSignatureSummary] = []
+    document_name: str = ""
+    document_doc_type: str = ""
+
+
+class DealCompleteRequest(BaseModel):
+    price_cents: int | None = Field(default=None, ge=0)
+    currency: str | None = Field(default=None, max_length=3)
+    notes: str | None = Field(default=None, max_length=5000)
+
+    @field_validator("currency")
+    @classmethod
+    def _validate_currency(cls, v: str | None) -> str | None:
+        return validate_currency(v) if v else v
+
+
+class AdminDealSummaryOut(DealSummaryOut):
+    patent_status: str
+    seller_email: str | None = None
+    buyer_email: str | None = None
+    document_count: int = 0
+    pending_doc_requests: int = 0
+    esign_status: ESignStatus | None = None
+

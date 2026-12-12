@@ -81,6 +81,83 @@ export interface DealDetail extends DealSummary {
   nda_document: DealDocument | null
 }
 
+export type DealDocType =
+  | "patent_proof"
+  | "assignment"
+  | "license"
+  | "nda"
+  | "work_product"
+  | "other"
+
+export type DocRequestStatus = "pending" | "approved" | "declined"
+
+export interface DocumentRequestItem {
+  id: number
+  deal_id: number
+  requester_id: number
+  requester_email: string | null
+  description: string
+  requested_doc_type: DealDocType | null
+  status: DocRequestStatus
+  declined_reason: string | null
+  fulfilled_document_id: number | null
+  fulfilled_document: DealDocument | null
+  created_at: string
+  updated_at: string
+}
+
+export type ESignStatus = "pending_admin" | "pending_parties" | "completed" | "cancelled"
+
+export interface ESignSignatureInfo {
+  signer_id: number
+  signer_email: string | null
+  status: "pending" | "signed" | "rejected"
+  document_hash: string | null
+  rejection_reason: string | null
+  signed_at: string | null
+}
+
+export interface ESignRequestItem {
+  id: number
+  deal_id: number
+  document_id: number
+  initiated_by: number
+  status: ESignStatus
+  admin_notes: string | null
+  initiated_at: string | null
+  completed_at: string | null
+  created_at: string
+  updated_at: string
+  signed_by: number[]
+  rejected_by: number[]
+  signatures: ESignSignatureInfo[]
+  document_name: string
+  document_doc_type: string
+}
+
+export interface AdminDealSummary extends DealSummary {
+  patent_status: string
+  seller_email: string | null
+  buyer_email: string | null
+  document_count: number
+  pending_doc_requests: number
+  esign_status: ESignStatus | null
+}
+
+export interface AuditLogEntry {
+  id: number
+  actor_id: number | null
+  actor_email: string | null
+  actor_role: string | null
+  resource_type: string
+  resource_id: number | null
+  action: string
+  outcome: string
+  detail: string | null
+  ip_address: string | null
+  created_at: string
+}
+
 export interface PatentCreate {
   title: string
   description: string
@@ -346,4 +423,149 @@ export const downloadDealDocument = async (
 
   return res.blob()
 }
+
+/** Upload and share a non-NDA document on a deal (allowed after NDA is signed). */
+export const uploadDealDocument = (
+  dealId: number,
+  file: File,
+  docType: Exclude<DealDocType, "nda">,
+  token: string,
+) => {
+  const form = new FormData()
+  form.append("file", file)
+  form.append("doc_type", docType)
+  form.append("deal_id", String(dealId))
+  return request<{
+    id: number
+    file_name: string
+    doc_type: string
+    mime_type: string
+    size_bytes: number
+    created_at: string
+  }>("/documents/upload", {
+    method: "POST",
+    body: form,
+    token,
+  })
+}
+
+/** Buyer requests a specific document after NDA completion. */
+export const createDocumentRequest = (
+  dealId: number,
+  body: { description: string; requested_doc_type?: DealDocType | null },
+  token: string,
+) =>
+  request<DocumentRequestItem>(`/deals/${dealId}/document-requests`, {
+    method: "POST",
+    body: JSON.stringify(body),
+    token,
+  })
+
+/** List document requests for a deal. */
+export const getDocumentRequests = (dealId: number, token: string) =>
+  request<DocumentRequestItem[]>(`/deals/${dealId}/document-requests`, { token })
+
+/** Seller or admin approves (linking a doc ID) or declines a document request. */
+export const respondToDocumentRequest = (
+  dealId: number,
+  reqId: number,
+  body: {
+    action: "approve" | "decline"
+    fulfilled_document_id?: number
+    declined_reason?: string
+  },
+  token: string,
+) =>
+  request<DocumentRequestItem>(`/deals/${dealId}/document-requests/${reqId}/respond`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+    token,
+  })
+
+/** List e-sign requests for a deal (party or admin). */
+export const getDealESignRequests = (dealId: number, token: string) =>
+  request<ESignRequestItem[]>(`/deals/${dealId}/esign-requests`, { token })
+
+/** Party signs an initiated e-sign request. */
+export const signESignRequest = (esignId: number, token: string) =>
+  request<ESignRequestItem>(`/esign-requests/${esignId}/sign`, {
+    method: "POST",
+    token,
+  })
+
+/** Party rejects/declines an initiated e-sign request. */
+export const rejectESignRequest = (esignId: number, reason: string, token: string) =>
+  request<ESignRequestItem>(`/esign-requests/${esignId}/reject`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+    token,
+  })
+
+/** Cancel an open deal. */
+export const cancelDeal = (dealId: number, token: string) =>
+  request<DealSummary>(`/deals/${dealId}/cancel`, { method: "POST", token })
+
+/** Fetch chronological audit trail scoped to a deal. */
+export const getDealAuditLogs = (dealId: number, token: string) =>
+  request<AuditLogEntry[]>(`/deals/${dealId}/audit-logs`, { token })
+
+// ─── Admin Deals, E-Sign Oversight & Platform Audit Logs ─────────────────────
+
+export const adminListDeals = (token: string, status?: string) => {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : ""
+  return request<AdminDealSummary[]>(`/admin/deals${qs}`, { token })
+}
+
+export const adminCreateESign = (
+  dealId: number,
+  body: { document_id: number; admin_notes?: string },
+  token: string,
+) =>
+  request<ESignRequestItem>(`/admin/deals/${dealId}/esign-requests`, {
+    method: "POST",
+    body: JSON.stringify(body),
+    token,
+  })
+
+export const adminInitiateESign = (
+  esignId: number,
+  adminNotes: string | undefined,
+  token: string,
+) =>
+  request<ESignRequestItem>(`/admin/esign-requests/${esignId}/initiate`, {
+    method: "POST",
+    body: JSON.stringify(adminNotes ? { admin_notes: adminNotes } : {}),
+    token,
+  })
+
+export const adminCancelESign = (esignId: number, token: string) =>
+  request<ESignRequestItem>(`/admin/esign-requests/${esignId}/cancel`, {
+    method: "POST",
+    token,
+  })
+
+export const adminCompleteDeal = (
+  dealId: number,
+  body: { price_cents?: number; currency?: string; notes?: string } | undefined,
+  token: string,
+) =>
+  request<DealSummary>(`/admin/deals/${dealId}/complete`, {
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+    token,
+  })
+
+export const adminGetAuditLogs = (
+  token: string,
+  params?: { resource_type?: string; resource_id?: number; action?: string; limit?: number },
+) => {
+  const qs = new URLSearchParams()
+  if (params?.resource_type) qs.set("resource_type", params.resource_type)
+  if (params?.resource_id) qs.set("resource_id", String(params.resource_id))
+  if (params?.action) qs.set("action", params.action)
+  if (params?.limit) qs.set("limit", String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ""
+  return request<AuditLogEntry[]>(`/admin/audit-logs${suffix}`, { token })
+}
+
 

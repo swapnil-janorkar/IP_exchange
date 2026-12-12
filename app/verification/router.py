@@ -14,11 +14,12 @@ PENDING_VERIFICATION, and only for admins.
 
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import User
+from app.core.audit_service import record_audit_log
 from app.core.database import get_db
 from app.patents.models import Patent, PatentStatus
 from app.patents.schemas import PatentOut
@@ -98,6 +99,7 @@ def _require_one_of(patent: Patent, allowed: set) -> None:
 async def approve_patent(
     patent_id: int,
     background_tasks: BackgroundTasks,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -107,6 +109,15 @@ async def approve_patent(
     patent.status = PatentStatus.VERIFIED
     patent.rejection_reason = None
 
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="approve",
+        detail=f"Admin approved patent #{patent.id} ('{patent.title}') -> VERIFIED.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
 
@@ -120,6 +131,7 @@ async def approve_patent(
 async def reject_patent(
     patent_id: int,
     body: RejectRequest,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -129,6 +141,15 @@ async def reject_patent(
     patent.status = PatentStatus.REJECTED
     patent.rejection_reason = body.reason
 
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="reject",
+        detail=f"Admin rejected patent #{patent.id}. Reason: {body.reason}",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -138,6 +159,7 @@ async def reject_patent(
 async def request_info(
     patent_id: int,
     body: RequestInfoRequest,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -153,6 +175,15 @@ async def request_info(
     patent.status = PatentStatus.ADDITIONAL_INFO_REQUESTED
     patent.rejection_reason = body.message  # reuse existing field for the info request message
 
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="request_info",
+        detail=f"Admin requested additional info for patent #{patent.id}: {body.message}",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -161,6 +192,7 @@ async def request_info(
 @router.post("/{patent_id}/mark-sold", response_model=PatentOut)
 async def mark_sold(
     patent_id: int,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -170,6 +202,15 @@ async def mark_sold(
 
     patent.status = PatentStatus.SOLD
 
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="mark_sold",
+        detail=f"Admin manually marked patent #{patent.id} as SOLD and removed it from search.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -178,6 +219,7 @@ async def mark_sold(
 @router.post("/{patent_id}/list", response_model=PatentOut)
 async def list_patent(
     patent_id: int,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -188,6 +230,15 @@ async def list_patent(
 
     patent.status = PatentStatus.LISTED
 
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="list",
+        detail=f"Admin published patent #{patent.id} ('{patent.title}') to marketplace -> LISTED.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -202,6 +253,7 @@ async def list_patent(
 async def regenerate_summary(
     patent_id: int,
     background_tasks: BackgroundTasks,
+    request: Request,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
@@ -225,6 +277,15 @@ async def regenerate_summary(
 
     # Clear existing summary so caller can see it's being regenerated
     patent.ai_summary = None
+    record_audit_log(
+        db,
+        actor_id=_admin.id,
+        resource_type="patent",
+        resource_id=patent.id,
+        action="regenerate_summary",
+        detail=f"Admin triggered AI summary regeneration for patent #{patent.id}.",
+        request=request,
+    )
     await db.commit()
     await db.refresh(patent)
 
@@ -242,13 +303,13 @@ async def _run_ai_pipeline(patent_id: int) -> None:
     from app.core.database import AsyncSessionLocal
     from app.ai.service import generate_patent_summary, generate_and_store_embedding
 
-    async with AsyncSessionLocal() as session:
-        from app.patents.models import Patent
-        patent = await session.get(Patent, patent_id)
-        if patent is None:
-            return
-        try:
+    try:
+        async with AsyncSessionLocal() as session:
+            from app.patents.models import Patent
+            patent = await session.get(Patent, patent_id)
+            if patent is None:
+                return
             await generate_patent_summary(patent, session)
             await generate_and_store_embedding(patent, session)
-        except Exception as exc:
-            logger.error("AI pipeline failed for patent #%d: %s", patent_id, exc)
+    except Exception as exc:
+        logger.error("AI pipeline failed for patent #%d: %s", patent_id, exc)

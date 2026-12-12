@@ -41,7 +41,14 @@ from app.main import app
 
 # Import models so their tables register on Base.metadata before create_all.
 from app.patents.models import Patent  # noqa: F401
-from app.patents.exchange_models import Deal, Document, Embedding, Signature  # noqa: F401
+from app.patents.exchange_models import (  # noqa: F401
+    Deal,
+    Document,
+    DocumentRequest,
+    Embedding,
+    ESignRequest,
+    Signature,
+)
 from app.ipvexa.models import IPRRecord, Job, Service, ServiceRequest, WorkReport  # noqa: F401
 
 

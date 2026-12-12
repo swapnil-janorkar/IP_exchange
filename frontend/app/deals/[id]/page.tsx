@@ -3,19 +3,72 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { useParams } from "next/navigation"
-import { AlertCircle, ArrowLeft, Download, FileText, Loader2, Upload } from "lucide-react"
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Clock,
+  Download,
+  FilePlus2,
+  FileText,
+  History,
+  Loader2,
+  PenTool,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Upload,
+  XCircle,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { AuditTimeline } from "@/components/deals/audit-timeline"
 import { useAuth } from "@/contexts/auth-context"
 import {
+  cancelDeal,
+  createDocumentRequest,
   downloadDealDocument,
   getDeal,
+  getDealAuditLogs,
   getDealDocuments,
+  getDealESignRequests,
+  getDocumentRequests,
+  rejectESignRequest,
+  respondToDocumentRequest,
   signDealNda,
+  signESignRequest,
+  uploadDealDocument,
   uploadDealNda,
+  type AuditLogEntry,
   type DealDetail,
+  type DealDocType,
   type DealDocument,
+  type DocumentRequestItem,
+  type ESignRequestItem,
 } from "@/lib/api"
+
+const DEAL_STEPS = [
+  { key: "initiated", label: "Initiated" },
+  { key: "negotiating", label: "NDA Complete" },
+  { key: "pending_signature", label: "E-Sign Active" },
+  { key: "signed", label: "Signed" },
+  { key: "completed", label: "Completed · Sold" },
+]
+
+const SHARE_DOC_TYPES: { value: Exclude<DealDocType, "nda">; label: string }[] = [
+  { value: "assignment", label: "Assignment Agreement" },
+  { value: "license", label: "License Agreement" },
+  { value: "work_product", label: "Technical / Work Product" },
+  { value: "patent_proof", label: "Patent Filing Proof" },
+  { value: "other", label: "Other Supporting Document" },
+]
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 
 export default function DealDetailPage() {
   return (
@@ -37,27 +90,59 @@ export default function DealDetailPage() {
 function DealDetailContent() {
   const { id } = useParams<{ id: string }>()
   const { user, isAuthenticated } = useAuth()
+
   const [deal, setDeal] = useState<DealDetail | null>(null)
   const [documents, setDocuments] = useState<DealDocument[]>([])
+  const [docRequests, setDocRequests] = useState<DocumentRequestItem[]>([])
+  const [esignRequests, setEsignRequests] = useState<ESignRequestItem[]>([])
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([])
+
   const [isLoading, setIsLoading] = useState(true)
   const [isWorking, setIsWorking] = useState(false)
-  const [acceptedNda, setAcceptedNda] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const fileInput = useRef<HTMLInputElement>(null)
+  const [successNotice, setSuccessNotice] = useState<string | null>(null)
+
+  // NDA consent
+  const [acceptedNda, setAcceptedNda] = useState(false)
+  const ndaFileInput = useRef<HTMLInputElement>(null)
+
+  // Share document after NDA
+  const [shareDocType, setShareDocType] = useState<Exclude<DealDocType, "nda">>("assignment")
+  const shareFileInput = useRef<HTMLInputElement>(null)
+
+  // Buyer request document form
+  const [reqDesc, setReqDesc] = useState("")
+  const [reqDocType, setReqDocType] = useState<DealDocType | "">("")
+
+  // Seller fulfill / decline state keyed by request ID
+  const [selectedExistingDoc, setSelectedExistingDoc] = useState<Record<number, string>>({})
+  const [declineReasons, setDeclineReasons] = useState<Record<number, string>>({})
+  const [fulfillDocType, setFulfillDocType] = useState<Record<number, Exclude<DealDocType, "nda">>>({})
+  const fulfillFileRefs = useRef<Record<number, HTMLInputElement | null>>({})
+
+  // E-sign consent + reject inputs keyed by esign ID
+  const [esignConsent, setEsignConsent] = useState<Record<number, boolean>>({})
+  const [esignRejectOpen, setEsignRejectOpen] = useState<Record<number, boolean>>({})
+  const [esignRejectReason, setEsignRejectReason] = useState<Record<number, string>>({})
+
   const dealId = Number(id)
   const invalidDealId = !Number.isInteger(dealId) || dealId <= 0
 
   const loadDeal = useCallback(async () => {
-    if (!user) return
-    if (invalidDealId) return
-
+    if (!user || invalidDealId) return
     try {
-      const [dealData, documentData] = await Promise.all([
+      const [dealData, documentData, reqData, esignData, logsData] = await Promise.all([
         getDeal(dealId, user.access_token),
         getDealDocuments(dealId, user.access_token),
+        getDocumentRequests(dealId, user.access_token),
+        getDealESignRequests(dealId, user.access_token),
+        getDealAuditLogs(dealId, user.access_token),
       ])
       setDeal(dealData)
       setDocuments(documentData)
+      setDocRequests(reqData)
+      setEsignRequests(esignData)
+      setAuditLogs(logsData)
       setError(null)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not load this deal.")
@@ -70,12 +155,14 @@ function DealDetailContent() {
     void Promise.resolve().then(loadDeal)
   }, [loadDeal])
 
-  const handleUpload = async (file?: File) => {
+  const handleUploadNda = async (file?: File) => {
     if (!file || !user || !deal) return
     setIsWorking(true)
     setError(null)
+    setSuccessNotice(null)
     try {
       await uploadDealNda(deal.id, file, user.access_token)
+      setSuccessNotice("NDA uploaded. Both parties can now review and sign.")
       await loadDeal()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not upload the NDA.")
@@ -84,13 +171,15 @@ function DealDetailContent() {
     }
   }
 
-  const handleSign = async () => {
+  const handleSignNda = async () => {
     if (!user || !deal) return
     setIsWorking(true)
     setError(null)
+    setSuccessNotice(null)
     try {
       await signDealNda(deal.id, user.access_token)
       setAcceptedNda(false)
+      setSuccessNotice("NDA signature recorded.")
       await loadDeal()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not sign the NDA.")
@@ -110,8 +199,183 @@ function DealDetailContent() {
       anchor.download = document.file_name
       anchor.click()
       URL.revokeObjectURL(url)
+      // Refresh audit logs so download event appears
+      const logsData = await getDealAuditLogs(deal.id, user.access_token)
+      setAuditLogs(logsData)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not download the document.")
+    }
+  }
+
+  const handleShareDoc = async (file?: File) => {
+    if (!file || !user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      await uploadDealDocument(deal.id, file, shareDocType, user.access_token)
+      setSuccessNotice(`Shared "${file.name}" (${shareDocType.replaceAll("_", " ")}).`)
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not upload deal document.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleCreateDocRequest = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!user || !deal || reqDesc.trim().length < 5) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      await createDocumentRequest(
+        deal.id,
+        {
+          description: reqDesc.trim(),
+          requested_doc_type: reqDocType || null,
+        },
+        user.access_token,
+      )
+      setReqDesc("")
+      setReqDocType("")
+      setSuccessNotice("Document request sent to the patent owner.")
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not submit document request.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleUploadAndFulfill = async (req: DocumentRequestItem, file?: File) => {
+    if (!file || !user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      const chosenType =
+        fulfillDocType[req.id] ??
+        (req.requested_doc_type && req.requested_doc_type !== "nda"
+          ? req.requested_doc_type
+          : "other")
+      const uploaded = await uploadDealDocument(deal.id, file, chosenType, user.access_token)
+      await respondToDocumentRequest(
+        deal.id,
+        req.id,
+        { action: "approve", fulfilled_document_id: uploaded.id },
+        user.access_token,
+      )
+      setSuccessNotice(`Uploaded "${uploaded.file_name}" and fulfilled request #${req.id}.`)
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not upload and fulfill request.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleFulfillWithExisting = async (req: DocumentRequestItem) => {
+    if (!user || !deal) return
+    const docId = Number(selectedExistingDoc[req.id])
+    if (!docId) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      await respondToDocumentRequest(
+        deal.id,
+        req.id,
+        { action: "approve", fulfilled_document_id: docId },
+        user.access_token,
+      )
+      setSuccessNotice(`Approved request #${req.id}.`)
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not fulfill request.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleDeclineRequest = async (req: DocumentRequestItem) => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      await respondToDocumentRequest(
+        deal.id,
+        req.id,
+        { action: "decline", declined_reason: declineReasons[req.id]?.trim() || undefined },
+        user.access_token,
+      )
+      setSuccessNotice(`Declined request #${req.id}.`)
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not decline request.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleSignEsign = async (esignId: number) => {
+    if (!user) return
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      const updated = await signESignRequest(esignId, user.access_token)
+      setEsignConsent((prev) => ({ ...prev, [esignId]: false }))
+      setSuccessNotice(
+        updated.status === "completed"
+          ? "Both parties have signed! Deal is now SIGNED and ready for admin completion."
+          : "Your e-signature has been recorded.",
+      )
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not sign document.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleRejectEsign = async (esignId: number) => {
+    if (!user) return
+    const reason = (esignRejectReason[esignId] ?? "").trim()
+    if (reason.length < 3) {
+      setError("Please provide at least 3 characters explaining why you declined signing.")
+      return
+    }
+    setIsWorking(true)
+    setError(null)
+    setSuccessNotice(null)
+    try {
+      await rejectESignRequest(esignId, reason, user.access_token)
+      setEsignRejectOpen((prev) => ({ ...prev, [esignId]: false }))
+      setEsignRejectReason((prev) => ({ ...prev, [esignId]: "" }))
+      setSuccessNotice("E-signature decline recorded for admin review.")
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not decline e-sign.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleCancelDeal = async () => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    try {
+      await cancelDeal(deal.id, user.access_token)
+      setSuccessNotice("Deal cancelled.")
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not cancel deal.")
+    } finally {
+      setIsWorking(false)
     }
   }
 
@@ -129,15 +393,27 @@ function DealDetailContent() {
   }
 
   const isSeller = user.id === deal?.seller_id
-  const hasSigned = deal?.nda_signed_by.includes(user.id) ?? false
+  const isBuyer = user.id === deal?.buyer_id
+  const isAdmin = user.role === "admin"
+  const isParty = isSeller || isBuyer
+  const isDealOpen = deal ? deal.status !== "cancelled" && deal.status !== "completed" : false
+  const hasSignedNda = deal?.nda_signed_by.includes(user.id) ?? false
+  const nonNdaDocuments = documents.filter((d) => d.doc_type !== "nda")
+  const activeStepIndex = deal ? DEAL_STEPS.findIndex((s) => s.key === deal.status) : -1
 
   return (
     <main className="min-h-screen violet-gradient-bg">
       <div className="mx-auto max-w-4xl px-4 py-10 sm:px-6">
-        <Link href="/deals" className="mb-6 inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
-          <ArrowLeft className="h-4 w-4" />
-          My deals
-        </Link>
+        <div className="mb-6 flex items-center justify-between gap-4">
+          <Link href={isAdmin ? "/admin" : "/deals"} className="inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
+            <ArrowLeft className="h-4 w-4" />
+            {isAdmin ? "Admin dashboard" : "My deals"}
+          </Link>
+          <Button variant="outline" size="sm" onClick={() => void loadDeal()} disabled={isLoading || isWorking}>
+            <RefreshCw className={`mr-2 h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
+        </div>
 
         {isLoading && !invalidDealId && (
           <div className="flex items-center justify-center gap-3 py-20 opacity-60">
@@ -155,55 +431,152 @@ function DealDetailContent() {
           </Card>
         )}
 
+        {successNotice && (
+          <Card className="glass-card mb-5 border-0">
+            <CardContent className="flex items-center gap-3 p-4 text-sm text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              {successNotice}
+            </CardContent>
+          </Card>
+        )}
+
         {!isLoading && deal && (
           <div className="flex flex-col gap-5">
+            {/* Header & Deal State Stepper */}
             <Card className="glass-card border-0">
               <CardContent className="p-6 sm:p-8">
-                <p className="text-xs font-semibold uppercase tracking-[0.2em] opacity-40">Deal #{deal.id}</p>
-                <h1 className="mt-2 text-2xl font-black tracking-tight sm:text-3xl">{deal.patent_title}</h1>
-                <div className="mt-3 flex flex-wrap gap-3 text-sm opacity-60">
-                  <span className="capitalize">{deal.status.replaceAll("_", " ")}</span>
-                  <span>·</span>
-                  <span>{deal.nda_complete ? "NDA signed by both parties" : "NDA signatures pending"}</span>
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-[0.2em] opacity-40">
+                      Deal #{deal.id} · Patent #{deal.patent_id}
+                    </p>
+                    <h1 className="mt-2 text-2xl font-black tracking-tight sm:text-3xl">
+                      {deal.patent_title}
+                    </h1>
+                    <div className="mt-3 flex flex-wrap gap-3 text-sm opacity-65">
+                      <span className="capitalize font-semibold">{deal.status.replaceAll("_", " ")}</span>
+                      <span>·</span>
+                      <span>
+                        {deal.nda_complete
+                          ? "NDA signed by both parties"
+                          : `NDA signatures: ${deal.nda_signed_by.length}/2`}
+                      </span>
+                      <span>·</span>
+                      <span>{isSeller ? "You are Seller" : isBuyer ? "You are Buyer" : "Admin Oversight"}</span>
+                    </div>
+                  </div>
+                  {isDealOpen && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleCancelDeal}
+                      disabled={isWorking}
+                      className="border-red-500/30 text-red-400 hover:bg-red-500/10"
+                    >
+                      <XCircle className="mr-1.5 h-3.5 w-3.5" />
+                      Cancel Deal
+                    </Button>
+                  )}
                 </div>
+
+                {deal.status === "cancelled" ? (
+                  <div className="mt-5 flex items-center gap-2 rounded-xl bg-red-500/10 border border-red-500/30 px-4 py-3 text-sm text-red-300">
+                    <XCircle className="h-4 w-4 shrink-0" />
+                    <span>This deal has been cancelled. Document sharing and e-sign are closed.</span>
+                  </div>
+                ) : (
+                  <div className="mt-6 flex flex-wrap items-center gap-2">
+                    {DEAL_STEPS.map((step, idx) => {
+                      const active = step.key === deal.status
+                      const done = activeStepIndex > idx || deal.status === "completed"
+                      return (
+                        <div key={step.key} className="flex items-center gap-2">
+                          <span
+                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                            style={{
+                              background: active
+                                ? "hsl(243 75% 65% / 0.2)"
+                                : done
+                                  ? "hsl(142 71% 55% / 0.14)"
+                                  : "hsl(222 16% 16%)",
+                              color: active
+                                ? "hsl(243 75% 78%)"
+                                : done
+                                  ? "hsl(142 71% 65%)"
+                                  : "hsl(215 20% 55%)",
+                              border: `1px solid ${
+                                active
+                                  ? "hsl(243 75% 65% / 0.45)"
+                                  : done
+                                    ? "hsl(142 71% 55% / 0.35)"
+                                    : "hsl(222 16% 24%)"
+                              }`,
+                            }}
+                          >
+                            {done && !active && <CheckCircle2 className="h-3 w-3" />}
+                            {step.label}
+                          </span>
+                          {idx < DEAL_STEPS.length - 1 && <span className="text-xs opacity-25">→</span>}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {deal.status === "completed" && (
+                  <div className="mt-5 flex items-center gap-3 rounded-xl bg-emerald-500/15 border border-emerald-500/35 px-4 py-3 text-sm text-emerald-200">
+                    <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
+                    <span>
+                      Deal completed and overseen by Admin. The patent has been marked <strong>Sold</strong> and removed from public search.
+                    </span>
+                  </div>
+                )}
               </CardContent>
             </Card>
 
+            {/* Step 1: Mutual NDA */}
             <Card className="glass-card border-0">
               <CardContent className="p-6 sm:p-8">
-                <div className="flex items-start gap-3">
-                  <FileText className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
-                  <div className="flex-1">
-                    <h2 className="font-bold">Mutual NDA</h2>
-                    <p className="mt-1 text-sm opacity-55">
-                      The patent owner uploads the NDA for this deal. Both parties must review and sign it before any patent or deal documents are shared. Signatures are recorded against your account and the uploaded document.
-                    </p>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <FileText className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+                    <div>
+                      <h2 className="font-bold">1. Mutual NDA</h2>
+                      <p className="mt-1 text-sm opacity-55">
+                        The patent owner uploads the NDA. Both parties must review and sign before confidential documents or requests unlock.
+                      </p>
+                    </div>
                   </div>
+                  {deal.nda_complete && (
+                    <span className="shrink-0 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300">
+                      NDA Complete
+                    </span>
+                  )}
                 </div>
 
-                {!deal.nda_document && isSeller && (
+                {!deal.nda_document && (isSeller || isAdmin) && isDealOpen && (
                   <div className="mt-5 rounded-xl border border-dashed border-primary/40 p-5">
                     <p className="text-sm font-semibold">Upload the approved NDA</p>
-                    <p className="mt-1 text-xs opacity-50">Use the NDA text or file approved for your organisation.</p>
+                    <p className="mt-1 text-xs opacity-50">Accepted: PDF, DOC, DOCX, or TXT.</p>
                     <input
-                      ref={fileInput}
+                      ref={ndaFileInput}
                       type="file"
                       accept=".pdf,.doc,.docx,.txt"
                       className="hidden"
                       onChange={(event) => {
                         const file = event.target.files?.[0]
                         event.target.value = ""
-                        void handleUpload(file)
+                        void handleUploadNda(file)
                       }}
                     />
-                    <Button className="mt-4" onClick={() => fileInput.current?.click()} disabled={isWorking}>
+                    <Button className="mt-4" onClick={() => ndaFileInput.current?.click()} disabled={isWorking}>
                       {isWorking ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
                       Upload NDA
                     </Button>
                   </div>
                 )}
 
-                {!deal.nda_document && !isSeller && (
+                {!deal.nda_document && !isSeller && !isAdmin && (
                   <p className="mt-5 rounded-xl bg-secondary/50 p-4 text-sm opacity-70">
                     Waiting for the patent owner to upload the deal NDA.
                   </p>
@@ -213,7 +586,11 @@ function DealDetailContent() {
                   <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-secondary/50 p-4">
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold">{deal.nda_document.file_name}</p>
-                      <p className="mt-1 text-xs capitalize opacity-50">{deal.nda_document.doc_type}</p>
+                      <p className="mt-1 text-xs opacity-50">
+                        NDA · {formatBytes(deal.nda_document.size_bytes)} ·{" "}
+                        {deal.nda_signed_by.includes(deal.seller_id) ? "Seller signed ✓" : "Seller pending"} ·{" "}
+                        {deal.nda_signed_by.includes(deal.buyer_id) ? "Buyer signed ✓" : "Buyer pending"}
+                      </p>
                     </div>
                     <Button variant="outline" size="sm" onClick={() => handleDownload(deal.nda_document!)} disabled={isWorking}>
                       <Download className="mr-2 h-4 w-4" />
@@ -222,7 +599,7 @@ function DealDetailContent() {
                   </div>
                 )}
 
-                {deal.nda_document && !hasSigned && (
+                {deal.nda_document && isParty && !hasSignedNda && isDealOpen && (
                   <div className="mt-5">
                     <label className="flex items-start gap-3 text-sm">
                       <input
@@ -233,39 +610,45 @@ function DealDetailContent() {
                       />
                       <span>I have reviewed the uploaded NDA and agree to sign it on behalf of my account.</span>
                     </label>
-                    <Button className="mt-4" onClick={handleSign} disabled={!acceptedNda || isWorking}>
+                    <Button className="mt-4" onClick={handleSignNda} disabled={!acceptedNda || isWorking}>
                       {isWorking && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                       Sign NDA
                     </Button>
                   </div>
                 )}
 
-                {hasSigned && !deal.nda_complete && (
+                {hasSignedNda && !deal.nda_complete && (
                   <p className="mt-5 rounded-xl bg-secondary/50 p-4 text-sm opacity-70">
-                    You have signed. The other party must also sign before documents become available.
+                    You have signed. The other party must also sign before documents and requests unlock.
                   </p>
                 )}
               </CardContent>
             </Card>
 
+            {/* Step 2: Shared Documents (unlocked after NDA) */}
             {deal.nda_complete && (
               <Card className="glass-card border-0">
                 <CardContent className="p-6 sm:p-8">
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <h2 className="font-bold">Shared documents</h2>
-                      <p className="mt-1 text-sm opacity-55">All documents attached to this patent are available to both deal parties.</p>
+                      <h2 className="font-bold">2. Shared Documents</h2>
+                      <p className="mt-1 text-sm opacity-55">
+                        Confidential patent and deal documents shared between both NDA-bound parties.
+                      </p>
                     </div>
                     <span className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300">
-                      NDA complete
+                      Unlocked after NDA
                     </span>
                   </div>
+
                   <div className="mt-5 flex flex-col gap-2">
                     {documents.map((document) => (
                       <div key={document.id} className="flex items-center justify-between gap-3 rounded-xl bg-secondary/50 p-4">
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold">{document.file_name}</p>
-                          <p className="mt-1 text-xs capitalize opacity-50">{document.doc_type}</p>
+                          <p className="mt-1 text-xs capitalize opacity-50">
+                            {document.doc_type.replaceAll("_", " ")} · {formatBytes(document.size_bytes)} · ID #{document.id}
+                          </p>
                         </div>
                         <Button variant="outline" size="sm" onClick={() => handleDownload(document)}>
                           <Download className="mr-2 h-4 w-4" />
@@ -274,12 +657,489 @@ function DealDetailContent() {
                       </div>
                     ))}
                     {documents.length === 0 && (
-                      <p className="py-4 text-sm opacity-50">No patent documents are attached yet.</p>
+                      <p className="py-4 text-sm opacity-50">No patent or deal documents shared yet.</p>
+                    )}
+                  </div>
+
+                  {isDealOpen && (
+                    <div className="mt-6 rounded-xl border border-dashed border-primary/35 p-4">
+                      <p className="text-sm font-semibold flex items-center gap-2">
+                        <FilePlus2 className="h-4 w-4 text-primary" />
+                        Share a Document on This Deal
+                      </p>
+                      <p className="mt-1 text-xs opacity-50">
+                        Upload assignment agreements, licenses, technical specs, or supporting materials (audit-logged).
+                      </p>
+                      <div className="mt-3 flex flex-wrap items-center gap-3">
+                        <select
+                          value={shareDocType}
+                          onChange={(e) => setShareDocType(e.target.value as Exclude<DealDocType, "nda">)}
+                          className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium outline-none border border-white/10"
+                        >
+                          {SHARE_DOC_TYPES.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          ref={shareFileInput}
+                          type="file"
+                          accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0]
+                            e.target.value = ""
+                            void handleShareDoc(f)
+                          }}
+                        />
+                        <Button
+                          size="sm"
+                          onClick={() => shareFileInput.current?.click()}
+                          disabled={isWorking}
+                        >
+                          {isWorking ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
+                          Upload & Share
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Step 3: Document Requests (unlocked after NDA) */}
+            {deal.nda_complete && (
+              <Card className="glass-card border-0">
+                <CardContent className="p-6 sm:p-8">
+                  <div className="flex items-start gap-3">
+                    <Send className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+                    <div>
+                      <h2 className="font-bold">3. Document Requests</h2>
+                      <p className="mt-1 text-sm opacity-55">
+                        The buyer can formally request specific due-diligence or legal documents. The seller uploads & approves or declines each request.
+                      </p>
+                    </div>
+                  </div>
+
+                  {isBuyer && isDealOpen && (
+                    <form onSubmit={handleCreateDocRequest} className="mt-5 flex flex-col gap-3 rounded-xl bg-secondary/40 p-4 border border-white/5">
+                      <label className="text-xs font-semibold uppercase tracking-wider opacity-60">
+                        New Document Request
+                      </label>
+                      <textarea
+                        value={reqDesc}
+                        onChange={(e) => setReqDesc(e.target.value)}
+                        rows={2}
+                        placeholder="Describe the document you need (e.g., Signed IP Assignment draft, USPTO filing receipt, source benchmark report)…"
+                        className="w-full rounded-lg bg-background/60 px-3 py-2 text-sm outline-none border border-white/10 focus:border-primary/60"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <select
+                          value={reqDocType}
+                          onChange={(e) => setReqDocType(e.target.value as DealDocType | "")}
+                          className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium outline-none border border-white/10"
+                        >
+                          <option value="">Any Document Type</option>
+                          {SHARE_DOC_TYPES.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <Button type="submit" size="sm" disabled={isWorking || reqDesc.trim().length < 5}>
+                          {isWorking ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Send className="mr-2 h-4 w-4" />}
+                          Request Document
+                        </Button>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="mt-5 flex flex-col gap-3">
+                    {docRequests.length === 0 ? (
+                      <p className="text-sm opacity-50">No document requests have been submitted yet.</p>
+                    ) : (
+                      docRequests.map((req) => (
+                        <div
+                          key={req.id}
+                          className="rounded-xl p-4"
+                          style={{
+                            background: "hsl(222 16% 12% / 0.7)",
+                            border: "1px solid hsl(222 16% 22%)",
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-mono opacity-40">Request #{req.id}</span>
+                              {req.requested_doc_type && (
+                                <span className="rounded-full bg-primary/15 px-2.5 py-0.5 text-xs text-primary capitalize">
+                                  {req.requested_doc_type.replaceAll("_", " ")}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
+                                req.status === "approved"
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : req.status === "declined"
+                                    ? "bg-red-500/15 text-red-300"
+                                    : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {req.status}
+                            </span>
+                          </div>
+
+                          <p className="mt-2 text-sm leading-relaxed opacity-85">{req.description}</p>
+
+                          {req.status === "approved" && req.fulfilled_document && (
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-3 py-2">
+                              <span className="text-xs text-emerald-200">
+                                Fulfilled with: <strong>{req.fulfilled_document.file_name}</strong>
+                              </span>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => handleDownload(req.fulfilled_document!)}
+                              >
+                                <Download className="mr-1.5 h-3.5 w-3.5" />
+                                Download
+                              </Button>
+                            </div>
+                          )}
+
+                          {req.status === "declined" && req.declined_reason && (
+                            <p className="mt-2 text-xs text-red-300">
+                              Declined reason: {req.declined_reason}
+                            </p>
+                          )}
+
+                          {req.status === "pending" && (isSeller || isAdmin) && isDealOpen && (
+                            <div className="mt-4 flex flex-col gap-3 border-t border-white/10 pt-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  value={
+                                    fulfillDocType[req.id] ??
+                                    (req.requested_doc_type && req.requested_doc_type !== "nda"
+                                      ? req.requested_doc_type
+                                      : "other")
+                                  }
+                                  onChange={(e) =>
+                                    setFulfillDocType((prev) => ({
+                                      ...prev,
+                                      [req.id]: e.target.value as Exclude<DealDocType, "nda">,
+                                    }))
+                                  }
+                                  className="rounded-lg bg-secondary px-2.5 py-1.5 text-xs outline-none border border-white/10"
+                                >
+                                  {SHARE_DOC_TYPES.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  ref={(el) => {
+                                    fulfillFileRefs.current[req.id] = el
+                                  }}
+                                  type="file"
+                                  accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0]
+                                    e.target.value = ""
+                                    void handleUploadAndFulfill(req, f)
+                                  }}
+                                />
+                                <Button
+                                  size="sm"
+                                  onClick={() => fulfillFileRefs.current[req.id]?.click()}
+                                  disabled={isWorking}
+                                >
+                                  <Upload className="mr-1.5 h-3.5 w-3.5" />
+                                  Upload & Fulfill
+                                </Button>
+
+                                {nonNdaDocuments.length > 0 && (
+                                  <>
+                                    <select
+                                      value={selectedExistingDoc[req.id] ?? ""}
+                                      onChange={(e) =>
+                                        setSelectedExistingDoc((prev) => ({
+                                          ...prev,
+                                          [req.id]: e.target.value,
+                                        }))
+                                      }
+                                      className="rounded-lg bg-secondary px-2.5 py-1.5 text-xs outline-none border border-white/10 max-w-[200px]"
+                                    >
+                                      <option value="">Or link existing doc…</option>
+                                      {nonNdaDocuments.map((d) => (
+                                        <option key={d.id} value={String(d.id)}>
+                                          #{d.id} {d.file_name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => void handleFulfillWithExisting(req)}
+                                      disabled={!selectedExistingDoc[req.id] || isWorking}
+                                    >
+                                      Attach
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  type="text"
+                                  value={declineReasons[req.id] ?? ""}
+                                  onChange={(e) =>
+                                    setDeclineReasons((prev) => ({
+                                      ...prev,
+                                      [req.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Optional reason if declining…"
+                                  className="flex-1 min-w-[200px] rounded-lg bg-background/60 px-3 py-1.5 text-xs outline-none border border-white/10"
+                                />
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => void handleDeclineRequest(req)}
+                                  disabled={isWorking}
+                                  className="border-red-500/30 text-red-400 hover:bg-red-500/10"
+                                >
+                                  Decline
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ))
                     )}
                   </div>
                 </CardContent>
               </Card>
             )}
+
+            {/* Step 4: Admin-Overseen E-Sign */}
+            {deal.nda_complete && (
+              <Card className="glass-card border-0">
+                <CardContent className="p-6 sm:p-8">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <PenTool className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+                      <div>
+                        <h2 className="font-bold">4. Admin-Overseen E-Sign</h2>
+                        <p className="mt-1 text-sm opacity-55">
+                          An IPX administrator prepares and initiates final agreement e-signing. Once both parties sign, Admin closes the deal and marks the patent Sold.
+                        </p>
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <Button asChild size="sm" variant="outline">
+                        <Link href="/admin">Manage in Admin</Link>
+                      </Button>
+                    )}
+                  </div>
+
+                  {esignRequests.length === 0 ? (
+                    <div className="mt-5 flex items-center gap-3 rounded-xl bg-secondary/40 p-4 text-sm opacity-65">
+                      <Clock className="h-4 w-4 shrink-0" />
+                      <span>
+                        No e-sign request initiated yet. Share your final assignment or license document above so an admin can initiate e-signing.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="mt-5 flex flex-col gap-4">
+                      {esignRequests.map((es) => {
+                        const targetDoc = documents.find((d) => d.id === es.document_id)
+                        const userAlreadySigned = es.signed_by.includes(user.id)
+                        const sellerSig = es.signatures.find((s) => s.signer_id === deal.seller_id)
+                        const buyerSig = es.signatures.find((s) => s.signer_id === deal.buyer_id)
+
+                        return (
+                          <div
+                            key={es.id}
+                            className="rounded-xl p-5"
+                            style={{
+                              background: "hsl(222 16% 12% / 0.8)",
+                              border: "1px solid hsl(222 16% 24%)",
+                            }}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="text-sm font-bold">
+                                  E-Sign #{es.id}: {es.document_name || `Document #${es.document_id}`}
+                                </p>
+                                <p className="text-xs opacity-50 capitalize mt-0.5">
+                                  {es.document_doc_type.replaceAll("_", " ")}
+                                </p>
+                              </div>
+                              <span
+                                className={`rounded-full px-3 py-1 text-xs font-semibold capitalize ${
+                                  es.status === "completed"
+                                    ? "bg-emerald-500/15 text-emerald-300"
+                                    : es.status === "pending_parties"
+                                      ? "bg-primary/20 text-primary"
+                                      : es.status === "cancelled"
+                                        ? "bg-red-500/15 text-red-300"
+                                        : "bg-amber-500/15 text-amber-300"
+                                }`}
+                              >
+                                {es.status === "pending_admin"
+                                  ? "Preparing by Admin"
+                                  : es.status.replaceAll("_", " ")}
+                              </span>
+                            </div>
+
+                            {es.admin_notes && (
+                              <p className="mt-3 rounded-lg bg-primary/10 border border-primary/20 px-3 py-2 text-xs opacity-85">
+                                <strong>Admin Witness Note:</strong> {es.admin_notes}
+                              </p>
+                            )}
+
+                            <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {[
+                                { label: "Seller", sig: sellerSig },
+                                { label: "Buyer", sig: buyerSig },
+                              ].map(({ label, sig }) => (
+                                <div key={label} className="rounded-lg bg-background/50 p-3 text-xs border border-white/5">
+                                  <div className="flex items-center justify-between">
+                                    <span className="font-semibold">{label}</span>
+                                    <span
+                                      className={`capitalize font-semibold ${
+                                        sig?.status === "signed"
+                                          ? "text-emerald-400"
+                                          : sig?.status === "rejected"
+                                            ? "text-red-400"
+                                            : "opacity-50"
+                                      }`}
+                                    >
+                                      {sig?.status ?? "pending"}
+                                    </span>
+                                  </div>
+                                  {sig?.document_hash && (
+                                    <p className="mt-1 font-mono text-[11px] opacity-50 truncate">
+                                      SHA-256: {sig.document_hash}
+                                    </p>
+                                  )}
+                                  {sig?.rejection_reason && (
+                                    <p className="mt-1 text-red-300">Reason: {sig.rejection_reason}</p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            {targetDoc && (
+                              <div className="mt-3">
+                                <Button variant="outline" size="sm" onClick={() => handleDownload(targetDoc)}>
+                                  <Download className="mr-1.5 h-3.5 w-3.5" />
+                                  Review Agreement
+                                </Button>
+                              </div>
+                            )}
+
+                            {es.status === "pending_parties" && isParty && !userAlreadySigned && isDealOpen && (
+                              <div className="mt-4 border-t border-white/10 pt-4">
+                                <label className="flex items-start gap-3 text-sm">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(esignConsent[es.id])}
+                                    onChange={(e) =>
+                                      setEsignConsent((prev) => ({
+                                        ...prev,
+                                        [es.id]: e.target.checked,
+                                      }))
+                                    }
+                                    className="mt-1 accent-primary"
+                                  />
+                                  <span>
+                                    I have reviewed the agreement under Admin oversight and consent to apply my binding e-signature (SHA-256 recorded).
+                                  </span>
+                                </label>
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                  <Button
+                                    size="sm"
+                                    onClick={() => void handleSignEsign(es.id)}
+                                    disabled={!esignConsent[es.id] || isWorking}
+                                  >
+                                    {isWorking ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <PenTool className="mr-1.5 h-4 w-4" />}
+                                    Sign Agreement
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() =>
+                                      setEsignRejectOpen((prev) => ({
+                                        ...prev,
+                                        [es.id]: !prev[es.id],
+                                      }))
+                                    }
+                                    className="border-red-500/30 text-red-400 hover:bg-red-500/10"
+                                  >
+                                    Decline Signing
+                                  </Button>
+                                </div>
+                                {esignRejectOpen[es.id] && (
+                                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    <input
+                                      type="text"
+                                      value={esignRejectReason[es.id] ?? ""}
+                                      onChange={(e) =>
+                                        setEsignRejectReason((prev) => ({
+                                          ...prev,
+                                          [es.id]: e.target.value,
+                                        }))
+                                      }
+                                      placeholder="Explain reason for declining…"
+                                      className="flex-1 min-w-[220px] rounded-lg bg-background/70 px-3 py-1.5 text-xs outline-none border border-white/10"
+                                    />
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => void handleRejectEsign(es.id)}
+                                      disabled={isWorking}
+                                      className="border-red-500/40 text-red-300"
+                                    >
+                                      Confirm Decline
+                                    </Button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Step 5: Audit Trail */}
+            <Card className="glass-card border-0">
+              <CardContent className="p-6 sm:p-8">
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <History className="h-5 w-5 text-primary" />
+                    <div>
+                      <h2 className="font-bold">5. Deal Audit Trail</h2>
+                      <p className="text-xs opacity-55">
+                        Append-only security record of interest, NDA, uploads, downloads, requests, e-signing, and completion.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-xs opacity-50">
+                    <Activity className="h-3.5 w-3.5" />
+                    {auditLogs.length} events
+                  </span>
+                </div>
+                <AuditTimeline logs={auditLogs} />
+              </CardContent>
+            </Card>
           </div>
         )}
       </div>

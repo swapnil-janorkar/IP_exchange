@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
-from app.core.audit_models import AuditLog
+from app.core.audit_service import record_audit_log
 from app.core.database import get_db
 from app.deals.service import get_nda_document, has_completed_nda
 from app.documents.storage import (
@@ -91,8 +91,11 @@ async def upload_document(
                 "You cannot attach a document to this deal.",
             )
 
-        if deal.status == DealStatus.CANCELLED:
-            raise HTTPException(409, "You cannot attach documents to a cancelled deal.")
+        if deal.status in {DealStatus.CANCELLED, DealStatus.COMPLETED}:
+            raise HTTPException(
+                409,
+                f"You cannot attach documents to a {deal.status.value} deal.",
+            )
 
         if doc_type == DocumentType.NDA:
             if user.id != deal.seller_id and user.role != UserRole.ADMIN:
@@ -136,22 +139,16 @@ async def upload_document(
         db.add(document)
         await db.flush()  # Generate document.id before creating the audit entry.
 
-        ip = request.client.host if request.client else None
-        user_agent = request.headers.get("user-agent")
-
-        audit = AuditLog(
-    actor_id=user.id,
-    resource_type="document",
-    resource_id=document.id,
-    action="upload",
-    outcome="success",
-    detail="Document uploaded successfully",
-    ip_address=ip,
-    user_agent=user_agent,
-)
-
-        db.add(audit)
-        await db.flush()
+        target_desc = f"deal #{deal_id}" if deal_id is not None else f"patent #{patent_id}"
+        record_audit_log(
+            db,
+            actor_id=user.id,
+            resource_type="document",
+            resource_id=document.id,
+            action="upload",
+            detail=f"Uploaded {doc_type.value} document '{original_filename}' for {target_desc}.",
+            request=request,
+        )
 
         await db.commit()
 

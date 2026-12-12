@@ -99,11 +99,19 @@ export default function DealsPage() {
                   <div className="text-right">
                     <p className="text-sm font-semibold capitalize">{deal.status.replaceAll("_", " ")}</p>
                     <p className="mt-1 text-xs opacity-50">
-                      {deal.nda_complete
-                        ? "NDA signed · documents available"
-                        : deal.nda_document_id
-                          ? "NDA awaiting signatures"
-                          : "NDA not uploaded"}
+                      {deal.status === "completed"
+                        ? "Deal completed · patent marked sold"
+                        : deal.status === "cancelled"
+                          ? "Deal cancelled"
+                          : deal.status === "signed"
+                            ? "Agreement signed · awaiting admin close"
+                            : deal.status === "pending_signature"
+                              ? "Admin-overseen e-sign active"
+                              : deal.nda_complete
+                                ? "NDA signed · documents available"
+                                : deal.nda_document_id
+                                  ? "NDA awaiting signatures"
+                                  : "NDA not uploaded"}
                     </p>
                   </div>
                 </CardContent>

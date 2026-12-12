@@ -61,6 +61,19 @@ class SignatureStatus(str, enum.Enum):
     REJECTED = "rejected"
 
 
+class DocRequestStatus(str, enum.Enum):
+    PENDING = "pending"       # buyer requested; seller yet to respond
+    APPROVED = "approved"     # seller uploaded + approved the request
+    DECLINED = "declined"     # seller declined the request
+
+
+class ESignStatus(str, enum.Enum):
+    PENDING_ADMIN = "pending_admin"   # awaiting admin to initiate/witness
+    PENDING_PARTIES = "pending_parties"  # admin initiated; parties must sign
+    COMPLETED = "completed"           # all required parties signed
+    CANCELLED = "cancelled"           # admin cancelled the e-sign request
+
+
 # ---------------------------------------------------------------------------
 # Document
 # ---------------------------------------------------------------------------
@@ -302,4 +315,141 @@ class Signature(Base):
     )
     document: Mapped["Document"] = relationship(
         "Document", back_populates="signatures", lazy="joined", viewonly=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# DocumentRequest  — buyer requests a specific document from the seller
+# ---------------------------------------------------------------------------
+
+
+class DocumentRequest(Base):
+    """
+    A formal request by the buyer (organisation) for a specific document
+    from the seller (innovator), only allowed after NDA is complete.
+
+    Flow:
+      buyer POSTs /deals/{id}/document-requests   → PENDING
+      seller PATCHes /deals/{id}/document-requests/{req_id}/respond
+          - approve: uploads the document, links fulfilled_document_id → APPROVED
+          - decline: sets declined_reason                              → DECLINED
+      admin can see all requests via /admin/deals/{id}/document-requests
+    """
+
+    __tablename__ = "document_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    deal_id: Mapped[int] = mapped_column(
+        ForeignKey("deals.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Who made the request (always the buyer)
+    requester_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    # Human description of what is being requested
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+
+    # Optional hint about expected document type
+    requested_doc_type: Mapped[DocumentType | None] = mapped_column(
+        Enum(DocumentType, name="document_type"),
+        nullable=True,
+    )
+
+    status: Mapped[DocRequestStatus] = mapped_column(
+        Enum(DocRequestStatus, name="doc_request_status"),
+        default=DocRequestStatus.PENDING,
+        nullable=False,
+        index=True,
+    )
+
+    # Filled in by seller when declining
+    declined_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # FK to Document uploaded by seller to fulfil this request
+    fulfilled_document_id: Mapped[int | None] = mapped_column(
+        ForeignKey("documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# ESignRequest  — admin-overseen electronic signature request
+# ---------------------------------------------------------------------------
+
+
+class ESignRequest(Base):
+    """
+    An admin-overseen e-signature request for a deal document.
+
+    Flow:
+      1. deal.status == NEGOTIATING
+      2. Admin POSTs /admin/deals/{id}/esign-requests  → PENDING_ADMIN
+         (admin reviews, sets witness notes, then initiates)
+      3. Admin PATCHes /esign-requests/{id}/initiate   → PENDING_PARTIES
+         Both parties are now expected to sign
+      4. Each party calls POST /esign-requests/{id}/sign (with consent checkbox)
+         → their Signature row is created / updated
+      5. When both seller + buyer have signed → status = COMPLETED,
+         deal.status advances to SIGNED
+      6. Admin can cancel at any time                  → CANCELLED
+    """
+
+    __tablename__ = "esign_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    deal_id: Mapped[int] = mapped_column(
+        ForeignKey("deals.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # The document to be e-signed (usually the assignment / license agreement)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("documents.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    # Admin who created this e-sign request
+    initiated_by: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    status: Mapped[ESignStatus] = mapped_column(
+        Enum(ESignStatus, name="esign_status"),
+        default=ESignStatus.PENDING_ADMIN,
+        nullable=False,
+        index=True,
+    )
+
+    # Optional admin notes / witness statement
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Timestamps for state transitions
+    initiated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
