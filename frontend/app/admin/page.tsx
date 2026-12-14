@@ -1,8 +1,9 @@
 "use client"
 
-import React, { useState } from "react"
+import { useSearchParams } from "next/navigation"
+import React, { Suspense } from "react"
 import Link from "next/link"
-import { Handshake, History, Shield, LogOut } from "lucide-react"
+import { Handshake, History, Shield } from "lucide-react"
 import { useAuth } from "@/contexts/auth-context"
 import { Button } from "@/components/ui/button"
 import AdminVerificationQueue from "@/components/patents/admin-verification-queue"
@@ -14,8 +15,12 @@ import {
 type AdminTab = "patents" | "deals" | "audit"
 
 export default function AdminPage() {
-  const { user, isAuthenticated, signOut } = useAuth()
-  const [tab, setTab] = useState<AdminTab>("patents")
+  return <Suspense fallback={<p role="status">Loading dashboard…</p>}><AdminDashboard /></Suspense>
+}
+
+function AdminDashboard() {
+  const { user, isAuthenticated } = useAuth()
+  const tab = useSearchParams().get("tab") || "patents"
 
   if (!isAuthenticated || !user) {
     return (
@@ -53,22 +58,23 @@ export default function AdminPage() {
   }
 
   const tabs: { key: AdminTab; label: string; icon: React.ReactNode }[] = [
-    { key: "patents", label: "Patent Verification", icon: <Shield className="h-4 w-4" /> },
-    { key: "deals", label: "Deals & E-Sign Oversight", icon: <Handshake className="h-4 w-4" /> },
-    { key: "audit", label: "Audit Trail", icon: <History className="h-4 w-4" /> },
+    { key: "patents", label: "Verification", icon: <Shield className="h-4 w-4" /> },
+    { key: "deals", label: "Signing", icon: <Handshake className="h-4 w-4" /> },
+    { key: "audit", label: "Audit trail", icon: <History className="h-4 w-4" /> },
   ]
 
   return (
     <div className="min-h-screen violet-gradient-bg">
-      <div className="mx-auto max-w-4xl px-4 pt-6 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-2">
+      <div className="mx-auto max-w-4xl px-4 pt-5">
+        <div className="grid grid-cols-3 gap-2 sm:flex">
           {tabs.map((item) => {
-            const active = tab === item.key
+            const active = item.key === tab || (item.key === "patents" && !["deals", "audit"].includes(tab))
             return (
-              <button
+              <Link
                 key={item.key}
-                onClick={() => setTab(item.key)}
-                className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all"
+                aria-current={active ? "page" : undefined}
+                href={item.key === "patents" ? "/admin" : `/admin?tab=${item.key}`}
+                className="inline-flex flex-col items-center justify-center gap-1.5 rounded-xl px-1 py-2.5 sm:flex-row sm:px-4 text-xs font-semibold transition-all"
                 style={{
                   background: active ? "hsl(243 75% 65% / 0.18)" : "hsl(222 18% 10%)",
                   color: active ? "hsl(243 75% 78%)" : "hsl(215 20% 60%)",
@@ -77,22 +83,13 @@ export default function AdminPage() {
               >
                 {item.icon}
                 {item.label}
-              </button>
+              </Link>
             )
           })}
         </div>
-        <div className="flex items-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link href="/browse">Browse</Link>
-          </Button>
-          <Button variant="ghost" size="sm" onClick={() => void signOut()}>
-            <LogOut className="mr-1.5 h-3.5 w-3.5" />
-            Sign out
-          </Button>
-        </div>
       </div>
 
-      {tab === "patents" && <AdminVerificationQueue token={user.access_token} />}
+      {tab !== "deals" && tab !== "audit" && <AdminVerificationQueue token={user.access_token} />}
       {tab === "deals" && <AdminDealsOversight token={user.access_token} />}
       {tab === "audit" && <AdminPlatformAuditTrail token={user.access_token} />}
     </div>

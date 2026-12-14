@@ -1,13 +1,7 @@
 import type { Metadata } from "next"
-import { Inter } from "next/font/google"
+import DashboardBar from "@/components/dashboard-bar"
 import "./globals.css"
 import { AuthProvider } from "@/contexts/auth-context"
-
-const inter = Inter({
-  subsets: ["latin"],
-  variable: "--font-inter",
-  display: "swap",
-})
 
 export const metadata: Metadata = {
   title: "IPX — IP Exchange Platform",
@@ -27,9 +21,9 @@ export default function RootLayout({
   children: React.ReactNode
 }) {
   return (
-    <html lang="en" className={`${inter.variable} dark`}>
+    <html lang="en" className="dark">
       <body className="font-sans antialiased">
-        <AuthProvider>{children}</AuthProvider>
+        <AuthProvider><DashboardBar />{children}</AuthProvider>
       </body>
     </html>
   )

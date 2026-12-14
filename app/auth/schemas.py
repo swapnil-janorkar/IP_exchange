@@ -28,6 +28,13 @@ class RegisterRequest(BaseModel):
     phone: str | None = None
     date_of_birth: date | None = None
 
+    @field_validator("role")
+    @classmethod
+    def _public_role(cls, role: UserRole) -> UserRole:
+        if role == UserRole.ADMIN:
+            raise ValueError("Administrator accounts cannot self-register.")
+        return role
+
     @field_validator("phone")
     @classmethod
     def _validate_phone(cls, v: str | None) -> str | None:

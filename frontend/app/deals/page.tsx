@@ -1,28 +1,20 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useLiveQuery } from "@/lib/use-live-query"
+import { RefreshStatus } from "@/components/refresh-status"
+import { useCallback } from "react"
 import Link from "next/link"
-import { AlertCircle, ArrowLeft, FileText, Loader2 } from "lucide-react"
+import { AlertCircle, ArrowLeft, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAuth } from "@/contexts/auth-context"
-import { getMyDeals, type DealSummary } from "@/lib/api"
+import { getMyDeals } from "@/lib/api"
 
 export default function DealsPage() {
   const { user, isAuthenticated } = useAuth()
-  const [deals, setDeals] = useState<DealSummary[]>([])
-  const [isLoading, setIsLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!user) return
-    getMyDeals(user.access_token)
-      .then(setDeals)
-      .catch((failure) =>
-        setError(failure instanceof Error ? failure.message : "Could not load deals."),
-      )
-      .finally(() => setIsLoading(false))
-  }, [user])
+  const token = user?.access_token ?? ""
+  const query = useLiveQuery(useCallback(() => getMyDeals(token), [token]), !!user)
+  const { data: deals = [], loading: isLoading, error } = query
 
   if (!isAuthenticated || !user) {
     return (
@@ -40,16 +32,15 @@ export default function DealsPage() {
   return (
     <main className="min-h-screen violet-gradient-bg">
       <div className="mx-auto max-w-4xl px-4 py-10 sm:px-6">
-        <Link href={user.role === "innovator" ? "/patents" : "/browse"} className="mb-6 inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
+        <Link href={user.role === "admin" ? "/admin" : user.role === "innovator" ? "/patents" : "/browse"} className="mb-6 inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
           <ArrowLeft className="h-4 w-4" />
-          {user.role === "innovator" ? "My patents" : "Browse patents"}
+          {user.role === "admin" ? "Admin" : user.role === "innovator" ? "My patents" : "Browse patents"}
         </Link>
         <header className="mb-8">
-          <div className="mb-2 flex items-center gap-2">
-            <FileText className="h-5 w-5 text-primary" />
-            <span className="text-xs font-semibold uppercase tracking-[0.2em] opacity-40">IPX</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h1 className="text-3xl font-black tracking-tight">My deals</h1>
+            <RefreshStatus query={query} />
           </div>
-          <h1 className="text-3xl font-black tracking-tight">My deals</h1>
           <p className="mt-2 text-sm opacity-55">Review interest, sign NDAs, and access shared documents.</p>
         </header>
 
@@ -96,7 +87,7 @@ export default function DealsPage() {
                       Deal #{deal.id} · {user.id === deal.buyer_id ? "Your interest" : "Incoming interest"}
                     </p>
                   </div>
-                  <div className="text-right">
+                  <div className="sm:text-right">
                     <p className="text-sm font-semibold capitalize">{deal.status.replaceAll("_", " ")}</p>
                     <p className="mt-1 text-xs opacity-50">
                       {deal.status === "completed"

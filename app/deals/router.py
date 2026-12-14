@@ -11,8 +11,10 @@ from app.auth.models import User, UserRole
 from app.core.audit_router import AuditLogOut, get_deal_audit_logs
 from app.core.audit_service import record_audit_log
 from app.core.database import get_db
+from app.notifications.service import notify_deal
 from app.deals.esign_router import build_esign_out
 from app.deals.service import (
+    dashboard_deals,
     get_nda_document,
     get_nda_signer_ids,
     has_completed_nda,
@@ -187,6 +189,7 @@ async def express_interest(
         detail=f"Organisation expressed interest in patent {patent.id}.",
         request=request,
     )
+    await notify_deal(db, deal, "interest", user.id)
     await db.commit()
     await db.refresh(deal)
     return await _deal_summary(deal, db)
@@ -203,7 +206,7 @@ async def list_my_deals(
             or_(Deal.seller_id == user.id, Deal.buyer_id == user.id)
         )
     result = await db.execute(query)
-    return [await _deal_summary(deal, db) for deal in result.scalars().all()]
+    return await dashboard_deals(db, list(result.scalars()))
 
 
 @router.get("/{deal_id}", response_model=DealDetailOut)
@@ -303,6 +306,7 @@ async def sign_nda(
             request=request,
         )
 
+    await notify_deal(db, deal, "nda_complete" if nda_now_complete else "nda_signed", user.id)
     await db.commit()
     await db.refresh(deal)
     summary = await _deal_summary(deal, db)
@@ -444,6 +448,7 @@ async def create_document_request(
         detail=f"Buyer requested document for deal #{deal.id}: {doc_req.description[:120]}",
         request=request,
     )
+    await notify_deal(db, deal, "document_requested", user.id)
     await db.commit()
     await db.refresh(doc_req)
     return await _serialize_doc_request(doc_req, deal.id, db)
@@ -563,6 +568,7 @@ async def respond_to_document_request(
         detail=detail,
         request=request,
     )
+    await notify_deal(db, deal, f"document_{doc_req.status.value}", user.id)
     await db.commit()
     await db.refresh(doc_req)
     return await _serialize_doc_request(doc_req, deal.id, db)
@@ -625,6 +631,7 @@ async def cancel_deal(
         detail=f"Deal #{deal.id} cancelled by user #{user.id}.",
         request=request,
     )
+    await notify_deal(db, deal, "deal_cancelled", user.id)
     await db.commit()
     await db.refresh(deal)
     return await _deal_summary(deal, db)

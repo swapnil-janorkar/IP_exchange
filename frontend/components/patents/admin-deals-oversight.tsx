@@ -1,6 +1,8 @@
 "use client"
 
-import React, { useCallback, useEffect, useState } from "react"
+import { useLiveQuery } from "@/lib/use-live-query"
+import { RefreshStatus } from "@/components/refresh-status"
+import React, { useCallback, useState } from "react"
 import Link from "next/link"
 import {
   AlertCircle,
@@ -14,7 +16,6 @@ import {
   Loader2,
   PenTool,
   Play,
-  RefreshCw,
   ShieldCheck,
   XCircle,
 } from "lucide-react"
@@ -33,10 +34,6 @@ import {
   getDealESignRequests,
   getDocumentRequests,
   type AdminDealSummary,
-  type AuditLogEntry,
-  type DealDocument,
-  type DocumentRequestItem,
-  type ESignRequestItem,
 } from "@/lib/api"
 
 function DealOversightCard({
@@ -49,54 +46,33 @@ function DealOversightCard({
   onUpdated: () => Promise<void>
 }) {
   const [expanded, setExpanded] = useState(false)
-  const [loadingDetails, setLoadingDetails] = useState(false)
   const [working, setWorking] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [actionError, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const [docs, setDocs] = useState<DealDocument[]>([])
-  const [docReqs, setDocReqs] = useState<DocumentRequestItem[]>([])
-  const [esigns, setEsigns] = useState<ESignRequestItem[]>([])
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([])
-
-  const [selectedDocId, setSelectedDocId] = useState<string>("")
+  const [selected, setSelected] = useState("")
   const [adminNotes, setAdminNotes] = useState("")
   const [completeNotes, setCompleteNotes] = useState("")
 
-  const loadDetails = useCallback(async () => {
-    setLoadingDetails(true)
-    try {
-      const [d, r, e, logs] = await Promise.all([
-        getDealDocuments(deal.id, token),
-        getDocumentRequests(deal.id, token),
-        getDealESignRequests(deal.id, token),
-        getDealAuditLogs(deal.id, token),
-      ])
-      setDocs(d)
-      setDocReqs(r)
-      setEsigns(e)
-      setAuditLogs(logs)
-      const nonNda = d.filter((item) => item.doc_type !== "nda")
-      if (nonNda.length > 0 && !selectedDocId) {
-        setSelectedDocId(String(nonNda[0].id))
-      }
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load deal details.")
-    } finally {
-      setLoadingDetails(false)
-    }
-  }, [deal.id, selectedDocId, token])
-
-  useEffect(() => {
-    if (expanded) {
-      void loadDetails()
-    }
-  }, [expanded, loadDetails])
+  const details = useLiveQuery(useCallback(() => Promise.all([
+    getDealDocuments(deal.id, token),
+    getDocumentRequests(deal.id, token),
+    getDealESignRequests(deal.id, token),
+    getDealAuditLogs(deal.id, token),
+  ]), [deal.id, token]), expanded)
+  const { refresh: loadDetails, loading: loadingDetails } = details
+  const [docs = [], docReqs = [], esigns = [], auditLogs = []] = details.data ?? []
+  const error = actionError || details.error
+  const nonNdaDocs = docs.filter(d => d.doc_type !== "nda" && d.doc_type !== "patent_proof")
+  const selectedDocId = selected || String(nonNdaDocs[0]?.id ?? "")
+  const alreadyRequested = esigns.some(request =>
+    request.document_id === Number(selectedDocId) &&
+    (request.status === "pending_admin" || request.status === "pending_parties")
+  )
 
   const handleCreateEsign = async () => {
     const docId = Number(selectedDocId)
-    if (!docId) return
+    if (!docId || alreadyRequested) return
     setWorking(true)
     setError(null)
     setNotice(null)
@@ -143,6 +119,7 @@ function DealOversightCard({
   }
 
   const handleCompleteDeal = async () => {
+    if (!window.confirm(`Complete deal #${deal.id}? This marks the patent sold and cancels competing open deals.`)) return
     setWorking(true)
     setError(null)
     setNotice(null)
@@ -162,7 +139,6 @@ function DealOversightCard({
     }
   }
 
-  const nonNdaDocs = docs.filter((d) => d.doc_type !== "nda")
   const canCreateEsign =
     deal.nda_complete &&
     (deal.status === "negotiating" || deal.status === "pending_signature") &&
@@ -176,8 +152,8 @@ function DealOversightCard({
         border: `1px solid ${expanded ? "hsl(243 75% 65% / 0.4)" : "hsl(222 16% 18%)"}`,
       }}
     >
-      <div className="p-5 flex items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
+      <div className="p-5 flex flex-col sm:flex-row items-start justify-between gap-4">
+        <div className="min-w-0 w-full flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-mono opacity-45">Deal #{deal.id}</span>
             <span className="rounded-full bg-primary/15 px-2.5 py-0.5 text-xs font-semibold text-primary capitalize">
@@ -194,12 +170,14 @@ function DealOversightCard({
             </span>
             {deal.esign_status && (
               <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-300 capitalize">
-                E-Sign: {deal.esign_status.replaceAll("_", " ")}
+                {deal.awaiting_admin + deal.awaiting_parties > 0
+                  ? `Signing · ${deal.awaiting_admin} with admin · ${deal.awaiting_parties} with parties`
+                  : `E-sign · ${deal.esign_status}`}
               </span>
             )}
           </div>
 
-          <h3 className="mt-2 font-bold text-base truncate">{deal.patent_title}</h3>
+          <h3 className="mt-2 font-bold text-base">{deal.patent_title}</h3>
           <p className="mt-1 text-xs opacity-60">
             Seller: {deal.seller_email ?? `#${deal.seller_id}`} · Buyer: {deal.buyer_email ?? `#${deal.buyer_id}`}
           </p>
@@ -217,8 +195,9 @@ function DealOversightCard({
           </Button>
           <button
             onClick={() => setExpanded((v) => !v)}
-            className="rounded-lg p-2 opacity-60 hover:opacity-100"
-            aria-label="Toggle deal details"
+            className="ipx-control rounded-lg p-2 opacity-60 hover:opacity-100"
+            aria-expanded={expanded}
+            aria-label={`Toggle details for deal ${deal.id}`}
           >
             {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </button>
@@ -313,7 +292,7 @@ function DealOversightCard({
                         {es.status === "pending_admin" && (
                           <Button size="sm" onClick={() => void handleInitiate(es.id)} disabled={working}>
                             <Play className="mr-1.5 h-3.5 w-3.5" />
-                            Initiate E-Sign (Release to Parties)
+                            Initiate signing
                           </Button>
                         )}
                         <Button
@@ -335,11 +314,14 @@ function DealOversightCard({
 
             {canCreateEsign ? (
               <div className="flex flex-col gap-2.5">
-                <p className="text-xs opacity-60">Create a new e-sign request for a shared deal agreement:</p>
+                <p className="text-xs opacity-60">{alreadyRequested
+                  ? "This document already has an active signing request."
+                  : "Choose a shared agreement to send for signing."}</p>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
+                    aria-label="Agreement document"
                     value={selectedDocId}
-                    onChange={(e) => setSelectedDocId(e.target.value)}
+                    onChange={(e) => setSelected(e.target.value)}
                     className="rounded-lg bg-secondary px-3 py-2 text-xs outline-none border border-white/10"
                   >
                     {nonNdaDocs.map((doc) => (
@@ -352,10 +334,11 @@ function DealOversightCard({
                     type="text"
                     value={adminNotes}
                     onChange={(e) => setAdminNotes(e.target.value)}
+                    aria-label="Admin witness notes"
                     placeholder="Admin witness notes (optional)…"
                     className="flex-1 min-w-[200px] rounded-lg bg-background/60 px-3 py-2 text-xs outline-none border border-white/10"
                   />
-                  <Button size="sm" onClick={() => void handleCreateEsign()} disabled={!selectedDocId || working}>
+                  <Button size="sm" onClick={() => void handleCreateEsign()} disabled={!selectedDocId || working || alreadyRequested}>
                     <PenTool className="mr-1.5 h-3.5 w-3.5" />
                     Create E-Sign Request
                   </Button>
@@ -419,47 +402,39 @@ function DealOversightCard({
 }
 
 export function AdminDealsOversight({ token }: { token: string }) {
-  const [deals, setDeals] = useState<AdminDealSummary[]>([])
-  const [statusFilter, setStatusFilter] = useState<string>("")
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
-  const loadDeals = useCallback(async () => {
-    setLoading(true)
-    try {
-      const data = await adminListDeals(token, statusFilter || undefined)
-      setDeals(data)
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load deals.")
-    } finally {
-      setLoading(false)
-    }
-  }, [statusFilter, token])
-
-  useEffect(() => {
-    void loadDeals()
-  }, [loadDeals])
+  const [statusFilter, setStatusFilter] = useState("")
+  const list = useLiveQuery(useCallback(() => adminListDeals(token), [token]))
+  const { data = [], loading, error, refresh: loadDeals } = list
+  const stages = [
+    { key: "prepare", label: "Prepare agreement", match: (d: AdminDealSummary) => d.status === "negotiating" },
+    { key: "release", label: "Awaiting admin", match: (d: AdminDealSummary) => d.status === "pending_signature" && d.awaiting_admin > 0 },
+    { key: "sign", label: "Awaiting parties", match: (d: AdminDealSummary) => d.status === "pending_signature" && d.awaiting_parties > 0 },
+    { key: "close", label: "Ready to close", match: (d: AdminDealSummary) => d.status === "signed" },
+  ]
+  const stage = stages.find(item => item.key === statusFilter)
+  const deals = stage ? data.filter(stage.match) : data.filter(d => !statusFilter || d.status === statusFilter)
 
   return (
     <div className="w-full max-w-4xl mx-auto px-4 py-8">
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65% / 0.15)", color: "hsl(243 75% 65%)" }}>
+          <div className="h-10 w-10 shrink-0 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65% / 0.15)", color: "hsl(243 75% 65%)" }}>
             <Handshake className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-xl font-black tracking-tight">Deals & E-Sign Oversight</h2>
+            <h2 className="text-xl font-black tracking-tight">Signing queue & deals</h2>
             <p className="text-sm opacity-50">Initiate e-signing, monitor agreements, and finalize patent sales</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
+            aria-label="Filter deals"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="rounded-lg bg-secondary px-3 py-1.5 text-xs font-semibold outline-none border border-white/10"
           >
-            <option value="">All Statuses</option>
+            <option value="">All deals</option>
+            {stages.map(s => <option key={s.key} value={s.key}>{s.label}</option>)}
             <option value="initiated">Initiated</option>
             <option value="negotiating">Negotiating</option>
             <option value="pending_signature">Pending Signature</option>
@@ -467,12 +442,20 @@ export function AdminDealsOversight({ token }: { token: string }) {
             <option value="completed">Completed</option>
             <option value="cancelled">Cancelled</option>
           </select>
-          <Button variant="outline" size="sm" onClick={() => void loadDeals()} disabled={loading}>
-            <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </Button>
+          <RefreshStatus query={list} />
         </div>
       </div>
+
+      {list.data && <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {stages.map(s => (
+          <button key={s.key} aria-pressed={s.key === statusFilter}
+            className="rounded-2xl border bg-card p-4 text-left hover:border-violet-400 aria-pressed:border-violet-400 aria-pressed:bg-violet-500/15"
+            onClick={() => setStatusFilter(s.key === statusFilter ? "" : s.key)}>
+            <span className="block text-xs text-slate-300">{s.label}</span>
+            <strong className="mt-1 block text-2xl text-violet-300">{data.filter(s.match).length}</strong>
+          </button>
+        ))}
+      </div>}
 
       {error && (
         <div className="mb-5 flex items-center gap-2 rounded-xl bg-red-500/10 border border-red-500/30 p-4 text-sm text-red-300">
@@ -486,7 +469,7 @@ export function AdminDealsOversight({ token }: { token: string }) {
           <Loader2 className="h-5 w-5 animate-spin" />
           Loading deals…
         </div>
-      ) : deals.length === 0 ? (
+      ) : !list.data ? null : deals.length === 0 ? (
         <Card className="glass-card border-0">
           <CardContent className="p-10 text-center text-sm opacity-55">
             No deals found for this filter.
@@ -504,36 +487,17 @@ export function AdminDealsOversight({ token }: { token: string }) {
 }
 
 export function AdminPlatformAuditTrail({ token }: { token: string }) {
-  const [logs, setLogs] = useState<AuditLogEntry[]>([])
   const [resourceType, setResourceType] = useState("")
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
-  const loadLogs = useCallback(async () => {
-    setLoading(true)
-    try {
-      const data = await adminGetAuditLogs(token, {
-        resource_type: resourceType || undefined,
-        limit: 150,
-      })
-      setLogs(data)
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load audit logs.")
-    } finally {
-      setLoading(false)
-    }
-  }, [resourceType, token])
-
-  useEffect(() => {
-    void loadLogs()
-  }, [loadLogs])
+  const audit = useLiveQuery(useCallback(() => adminGetAuditLogs(token, {
+    resource_type: resourceType || undefined, limit: 150,
+  }), [resourceType, token]))
+  const { data: logs = [], loading, error } = audit
 
   return (
     <div className="w-full max-w-4xl mx-auto px-4 py-8">
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65% / 0.15)", color: "hsl(243 75% 65%)" }}>
+          <div className="h-10 w-10 shrink-0 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65% / 0.15)", color: "hsl(243 75% 65%)" }}>
             <History className="h-5 w-5" />
           </div>
           <div>
@@ -541,8 +505,9 @@ export function AdminPlatformAuditTrail({ token }: { token: string }) {
             <p className="text-sm opacity-50">Immutable event log across auth, patents, deals, documents, and e-sign</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
+            aria-label="Filter audit events"
             value={resourceType}
             onChange={(e) => setResourceType(e.target.value)}
             className="rounded-lg bg-secondary px-3 py-1.5 text-xs font-semibold outline-none border border-white/10"
@@ -555,10 +520,7 @@ export function AdminPlatformAuditTrail({ token }: { token: string }) {
             <option value="document_request">Document Request</option>
             <option value="esign_request">E-Sign Request</option>
           </select>
-          <Button variant="outline" size="sm" onClick={() => void loadLogs()} disabled={loading}>
-            <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </Button>
+          <RefreshStatus query={audit} />
         </div>
       </div>
 

@@ -1,10 +1,10 @@
 "use client"
 
-import React, { useState, useEffect, useCallback, useRef } from "react"
+import React, { useState, useCallback, useRef } from "react"
 import Link from "next/link"
 import {
   Plus, Lightbulb, Loader2, AlertCircle, FileText, Calendar,
-  RefreshCw, ChevronDown, ChevronUp, ExternalLink, Sparkles,
+  Handshake, ChevronDown, ChevronUp, ArrowUpRight, Sparkles,
   FilePlus2, Trash2, Upload, X, Pencil, Save,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -12,11 +12,13 @@ import { Card, CardContent } from "@/components/ui/card"
 import { useAuth } from "@/contexts/auth-context"
 import PatentListingForm, { StatusBadge } from "@/components/patents/patent-listing-form"
 import {
-  getMyPatents, getPatentDocuments, uploadDocument, deletePatentDocument,
-  submitPatent, updatePatent, type Patent, type PatentDocument,
+  allPatents, getMyPatents, getMyDeals, getPatentDocuments, uploadDocument, deletePatentDocument,
+  submitPatent, updatePatent, type Patent,
 } from "@/lib/api"
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+import { useLiveQuery } from "@/lib/use-live-query"
+import { RefreshStatus } from "@/components/refresh-status"
+import { ProofDownload } from "@/components/patents/proof-download"
 
 // ─── Statuses that allow edits + document uploads ────────────────────────────
 const EDITABLE_STATUSES = new Set(["draft", "rejected", "additional_info_requested"])
@@ -32,26 +34,12 @@ function PatentDocumentList({
   token: string
   onDocumentChange: () => void
 }) {
-  const [docs, setDocs] = useState<PatentDocument[]>([])
-  const [loading, setLoading] = useState(false)
+  const { data: docs = [], loading, refresh: loadDocs, error: docsError } =
+    useLiveQuery(useCallback(() => getPatentDocuments(patent.id, token), [patent.id, token]))
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const canEdit = EDITABLE_STATUSES.has(patent.status)
-
-  const loadDocs = useCallback(async () => {
-    setLoading(true)
-    try {
-      const list = await getPatentDocuments(patent.id, token)
-      setDocs(list)
-    } catch {
-      // silent
-    } finally {
-      setLoading(false)
-    }
-  }, [patent.id, token])
-
-  useEffect(() => { loadDocs() }, [loadDocs])
 
   const handleUpload = async (file: File) => {
     if (file.type !== "application/pdf") { setUploadError("Only PDF files are accepted."); return }
@@ -71,7 +59,7 @@ function PatentDocumentList({
       await deletePatentDocument(patent.id, docId, token)
       await loadDocs()
       onDocumentChange()
-    } catch { /* silent */ }
+    } catch { setUploadError("Could not delete this document.") }
   }
 
   if (loading) return <div className="flex items-center gap-2 py-2 opacity-40"><Loader2 className="h-3.5 w-3.5 animate-spin" /><span className="text-xs">Loading documents…</span></div>
@@ -94,6 +82,7 @@ function PatentDocumentList({
         <input ref={fileRef} type="file" accept="application/pdf" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleUpload(f); e.target.value = "" }} />
       </div>
 
+      {docsError && <p role="alert" className="text-xs text-amber-300">{docsError}</p>}
       {uploadError && <p className="text-xs" style={{ color: "hsl(0 84% 60%)" }}>{uploadError}</p>}
 
       {docs.length === 0 ? (
@@ -105,16 +94,9 @@ function PatentDocumentList({
               <FileText className="h-3.5 w-3.5 shrink-0 opacity-50" />
               <span className="text-xs flex-1 truncate opacity-70">{doc.file_name}</span>
               <span className="text-xs opacity-30">{(doc.size_bytes / (1024 * 1024)).toFixed(1)} MB</span>
-              <a
-                href={`${API_BASE}${doc.storage_url}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="opacity-40 hover:opacity-70 transition-opacity"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
+              <ProofDownload patentId={patent.id} doc={doc} token={token} />
               {canEdit && (
-                <button className="opacity-30 hover:opacity-70 transition-opacity" onClick={() => handleDelete(doc.id)}>
+                <button aria-label={`Delete ${doc.file_name}`} className="opacity-30 hover:opacity-70 transition-opacity" onClick={() => handleDelete(doc.id)}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               )}
@@ -128,12 +110,11 @@ function PatentDocumentList({
 
 // ─── Patent Card ──────────────────────────────────────────────────────────────
 
-function PatentCard({ patent: initialPatent, token, onRefresh }: {
+function PatentCard({ patent, token, onRefresh }: {
   patent: Patent
   token: string
   onRefresh: () => void
 }) {
-  const [patent, setPatent] = useState(initialPatent)
   const [expanded, setExpanded] = useState(false)
 
   // Inline edit state
@@ -148,14 +129,6 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
 
-  // Sync when parent list refreshes
-  useEffect(() => {
-    setPatent(initialPatent)
-    setEditTitle(initialPatent.title)
-    setEditDesc(initialPatent.description)
-    setEditKeywords(initialPatent.keywords)
-  }, [initialPatent])
-
   const createdAt = new Date(patent.created_at).toLocaleDateString("en-US", {
     day: "numeric", month: "short", year: "numeric",
   })
@@ -169,12 +142,11 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
     if (editDesc.trim().length < 10) { setSaveError("Description must be at least 10 characters."); return }
     setSaving(true); setSaveError(null)
     try {
-      const updated = await updatePatent(patent.id, {
+      await updatePatent(patent.id, {
         title: editTitle.trim(),
         description: editDesc.trim(),
         keywords: editKeywords.trim(),
       }, token)
-      setPatent(updated)
       setEditing(false)
       onRefresh()
     } catch (err) {
@@ -232,14 +204,14 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
       }}
     >
       {/* ── Header */}
-      <div className="p-5 flex items-start gap-3">
+      <div className="flex items-start gap-2 p-4 sm:gap-3 sm:p-5">
         <div className="h-9 w-9 rounded-xl flex items-center justify-center shrink-0" style={{ background: "hsl(243 75% 65%/0.1)", color: "hsl(243 75% 65%)" }}>
           <FileText className="h-4 w-4" />
         </div>
         <div className="flex-1 min-w-0">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="font-bold text-sm truncate" style={{ color: "hsl(210 40% 98%)" }}>{patent.title}</p>
+              <p className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>{patent.title}</p>
               <div className="flex items-center gap-2 mt-0.5">
                 <span className="text-xs opacity-40 font-mono">#{patent.id}</span>
                 <span className="opacity-20">·</span>
@@ -264,7 +236,7 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
           )}
         </div>
 
-        <button onClick={() => setExpanded((v) => !v)} className="opacity-40 hover:opacity-70 transition-opacity shrink-0 mt-0.5">
+        <button aria-expanded={expanded} aria-label={`Toggle details for ${patent.title}`} onClick={() => setExpanded((v) => !v)} className="ipx-control shrink-0">
           {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
         </button>
       </div>
@@ -347,7 +319,7 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
                 <p className="text-xs uppercase tracking-wider opacity-40">Description</p>
                 {canEdit && (
                   <button
-                    onClick={() => setEditing(true)}
+                    onClick={() => { handleCancelEdit(); setEditing(true) }}
                     className="flex items-center gap-1 text-xs font-semibold opacity-50 hover:opacity-90 transition-opacity"
                     style={{ color: "hsl(243 75% 65%)" }}
                   >
@@ -367,9 +339,9 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
       {canSubmit && (
         <div className="px-5 pb-5 flex flex-col gap-2" style={{ borderTop: "1px solid hsl(222 16% 15%)" }}>
           <div className="pt-4 flex items-center gap-3 flex-wrap">
-            <p className="text-xs opacity-50 flex-1">
+            <p className="text-xs opacity-50 flex-1 basis-48">
               {patent.status === "draft"
-                ? "Upload a proof document below, then submit for admin review."
+                ? "Attach a proof document and submit for review."
                 : patent.status === "additional_info_requested"
                 ? "Add more documents or update details, then resubmit for admin review."
                 : "Fix the issues highlighted above, then resubmit for admin review."}
@@ -377,7 +349,7 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
             <Button
               size="sm"
               onClick={handleSubmit}
-              disabled={submitting || !patent.proof_document_url}
+              disabled={editing || submitting || !patent.proof_document_url}
               style={{
                 background: patent.proof_document_url ? "hsl(243 75% 65%)" : "hsl(222 16% 24%)",
                 color: "#fff",
@@ -410,24 +382,13 @@ function PatentCard({ patent: initialPatent, token, onRefresh }: {
 export default function PatentsPage() {
   const { user, isAuthenticated } = useAuth()
   const [showForm, setShowForm] = useState(false)
-  const [patents, setPatents] = useState<Patent[]>([])
-  const [isLoading, setIsLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-
+  const [filter, setFilter] = useState("all")
   const isInnovator = user?.role === "innovator"
-
-  const loadPatents = useCallback(async () => {
-    if (!user?.access_token || !isInnovator) { setIsLoading(false); return }
-    setIsLoading(true); setError(null)
-    try {
-      const list = await getMyPatents(user.access_token)
-      setPatents(list)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load patents.")
-    } finally { setIsLoading(false) }
-  }, [user, isInnovator])
-
-  useEffect(() => { loadPatents() }, [loadPatents])
+  const token = user?.access_token ?? ""
+  const portfolio = useLiveQuery(useCallback(() => allPatents(token, getMyPatents), [token]), isInnovator)
+  const { data: patents = [], loading: isLoading, error, refresh: loadPatents } = portfolio
+  const pipeline = useLiveQuery(useCallback(() => getMyDeals(token), [token]), isInnovator)
+  const openDeals = pipeline.data?.filter(d => d.status !== "completed" && d.status !== "cancelled")
 
   // Not authenticated
   if (!isAuthenticated || !user) {
@@ -435,6 +396,7 @@ export default function PatentsPage() {
       <div className="min-h-screen violet-gradient-bg flex items-center justify-center p-4">
         <div className="text-center">
           <p className="text-lg font-bold opacity-60">Please sign in to access this page.</p>
+          <Link className="ipx-control" href="/">Go to sign in</Link>
         </div>
       </div>
     )
@@ -446,7 +408,7 @@ export default function PatentsPage() {
       <div className="min-h-screen violet-gradient-bg flex items-center justify-center p-4">
         <div className="text-center max-w-sm">
           <p className="text-lg font-bold opacity-60">This page is for Innovators.</p>
-          <p className="text-sm opacity-40 mt-2">Switch your role to Innovator to list and manage patents.</p>
+          <p className="text-sm opacity-40 mt-2">Sign in with an innovator account to manage patents.</p>
         </div>
       </div>
     )
@@ -460,74 +422,85 @@ export default function PatentsPage() {
           token={user.access_token}
           onSuccess={() => {
             setShowForm(false)
+            setFilter("all")
             loadPatents()
           }}
-          onCancel={() => setShowForm(false)}
+          onCancel={() => { setShowForm(false); void loadPatents() }}
         />
       </div>
     )
   }
 
-  // Status summary
-  const statusCounts = {
-    draft:    patents.filter((p) => p.status === "draft").length,
-    pending:  patents.filter((p) => p.status === "pending_verification").length,
-    info:     patents.filter((p) => p.status === "additional_info_requested").length,
-    verified: patents.filter((p) => p.status === "verified").length,
-    listed:   patents.filter((p) => p.status === "listed").length,
-    sold:     patents.filter((p) => p.status === "sold").length,
-    rejected: patents.filter((p) => p.status === "rejected").length,
-  }
+  const statuses = [
+    ["all", "All", "#c4b5fd"],
+    ["draft", "Draft", "#adbdd1"],
+    ["pending_verification", "Pending", "#ffbe54"],
+    ["additional_info_requested", "Info req.", "#d596fe"],
+    ["verified", "Verified", "#53dc89"],
+    ["listed", "Listed", "#a9a4ff"],
+    ["sold", "Sold", "#ff9765"],
+    ["rejected", "Rejected", "#ff8080"],
+  ]
+  const byStatus = (key: string) => key === "all" ? patents : patents.filter(p => p.status === key)
+  const visible = byStatus(filter)
 
   // Patent dashboard
   return (
     <div className="min-h-screen violet-gradient-bg">
       <div className="max-w-4xl mx-auto px-4 py-10">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 mb-8 animate-float-up">
+        <div className="flex flex-wrap items-start justify-between gap-4 mb-8 animate-float-up">
           <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="text-2xl font-black tracking-tighter text-gradient">IPX</span>
-              <span className="text-xs font-semibold uppercase tracking-[0.2em] opacity-40">My Patents</span>
-            </div>
             <h1 className="text-3xl font-black tracking-tight" style={{ color: "hsl(210 40% 98%)" }}>
-              Your IP Portfolio
+              Your IP portfolio
             </h1>
             <p className="text-sm opacity-50 mt-1">Manage, track, and submit your inventions</p>
           </div>
-          <div className="flex gap-2 pt-1">
-            <Button asChild variant="outline" size="sm">
-              <Link href="/deals">My Deals</Link>
-            </Button>
-            <Button variant="outline" size="sm" onClick={loadPatents} disabled={isLoading}>
-              <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? "animate-spin" : ""}`} />
-              Refresh
-            </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <RefreshStatus query={{ ...portfolio, refresh: async () => { await Promise.all([loadPatents(), pipeline.refresh()]) } }} />
             <Button size="lg" onClick={() => setShowForm(true)} style={{ boxShadow: "0 4px 20px hsl(243 75% 65%/0.3)" }}>
               <Plus className="h-4 w-4 mr-2" />
-              List a Patent
+              List a patent
             </Button>
           </div>
         </div>
 
+        <section className="glass-card mb-7 rounded-2xl p-5" aria-label="Deals">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 font-bold">
+              <Handshake size={19} className="text-violet-300" /> Active deals
+              {openDeals && <span className="text-violet-300">{openDeals.length}</span>}
+            </h2>
+            <Link href="/deals" className="inline-flex items-center gap-1 text-sm text-violet-300">
+              All deals {pipeline.data && `(${pipeline.data.length})`} <ArrowUpRight size={16} />
+            </Link>
+          </div>
+          {pipeline.error && <p role="alert" className="text-sm text-amber-200">{pipeline.error} <button onClick={pipeline.refresh}>Retry</button></p>}
+          {pipeline.loading && <p className="mt-3 text-sm text-slate-400">Loading deals…</p>}
+          {openDeals?.length === 0 && <p className="mt-3 text-sm text-slate-400">New interest in your listings will appear here.</p>}
+          {openDeals?.slice(0, 3).map(deal => (
+            <Link key={deal.id} href={`/deals/${deal.id}`} className="mt-3 flex flex-wrap justify-between gap-2 border-t pt-3 text-sm hover:text-violet-300">
+              <span>#{deal.id} · {deal.patent_title}</span>
+              <span className="capitalize text-violet-300">{deal.status.replaceAll("_", " ")} · NDA {deal.nda_signed_by.length}/2</span>
+            </Link>
+          ))}
+        </section>
+
+        <h2 className="mb-4 text-lg font-bold">Patent listings {portfolio.data && `(${patents.length})`}</h2>
         {/* Status summary bar */}
         {!isLoading && patents.length > 0 && (
-          <div className="grid grid-cols-4 sm:grid-cols-7 gap-2 mb-6 animate-float-up">
-            {[
-              { label: "Draft",    value: statusCounts.draft,    color: "hsl(215 20% 55%)" },
-              { label: "Pending",  value: statusCounts.pending,  color: "hsl(38 92% 60%)"  },
-              { label: "Info Req.",value: statusCounts.info,     color: "hsl(280 70% 65%)" },
-              { label: "Verified", value: statusCounts.verified, color: "hsl(142 71% 55%)" },
-              { label: "Listed",   value: statusCounts.listed,   color: "hsl(243 75% 65%)" },
-              { label: "Sold",     value: statusCounts.sold,     color: "hsl(20 80% 55%)"  },
-              { label: "Rejected", value: statusCounts.rejected, color: "hsl(0 84% 60%)"   },
-            ].map((s) => (
-              <div key={s.label} className="rounded-xl p-2.5 text-center" style={{ background: "hsl(222 18% 10%)", border: "1px solid hsl(222 16% 18%)" }}>
-                <p className="text-lg font-black" style={{ color: s.color }}>{s.value}</p>
-                <p className="text-xs opacity-40">{s.label}</p>
-              </div>
+          <div aria-label="Filter patent listings" role="group" className="mb-6 grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+            {statuses.map(([key, label, color]) => (
+              <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}
+                className="rounded-xl border bg-card py-2 text-center hover:border-violet-400 aria-pressed:border-violet-400 aria-pressed:bg-violet-500/15">
+                <span className="block text-lg font-black" style={{ color }}>{byStatus(key).length}</span>
+                <span className="block text-xs text-slate-300">{label}</span>
+              </button>
             ))}
           </div>
+        )}
+        {patents.length > 0 && !visible.length && (
+          <p className="text-sm text-slate-300">No listings match this filter. <button className="ipx-control" onClick={() => setFilter("all")}>Show all</button></p>
         )}
 
         {/* Error */}
@@ -549,9 +522,9 @@ export default function PatentsPage() {
         )}
 
         {/* Empty state */}
-        {!isLoading && patents.length === 0 && (
+        {!isLoading && !error && patents.length === 0 && (
           <Card className="glass-card border-0 animate-scale-in">
-            <CardContent className="p-16 flex flex-col items-center gap-5 text-center">
+            <CardContent className="p-6 sm:p-16 flex flex-col items-center gap-5 text-center">
               <div
                 className="h-20 w-20 rounded-3xl flex items-center justify-center"
                 style={{ background: "hsl(243 75% 65%/0.1)", color: "hsl(243 75% 65%)" }}
@@ -577,7 +550,7 @@ export default function PatentsPage() {
         {/* Patent list */}
         {!isLoading && patents.length > 0 && (
           <div className="flex flex-col gap-4 stagger">
-            {patents.map((patent) => (
+            {visible.map((patent) => (
               <div key={patent.id} className="animate-float-up opacity-0">
                 <PatentCard patent={patent} token={user.access_token} onRefresh={loadPatents} />
               </div>

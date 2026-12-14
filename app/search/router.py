@@ -15,15 +15,18 @@ from __future__ import annotations
 import json
 import logging
 import math
-from typing import Annotated
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
-from app.auth.models import User
+from app.auth.models import User, UserRole
+from app.auth.rbac import require_role
+from app.patents.router import search_listed
+from app.search.models import SearchHistory
 from app.core.config import settings
 from app.core.database import get_db
 from app.patents.exchange_models import Embedding
@@ -39,6 +42,7 @@ router = APIRouter(prefix="/search", tags=["search"])
 
 
 class SemanticSearchRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
     query: str = Field(..., min_length=2, max_length=500, description="Natural-language search query")
     top_k: int = Field(default=10, ge=1, le=50, description="Number of results to return")
 
@@ -74,12 +78,62 @@ async def _embed_query(query: str) -> list[float] | None:
             input=query,
         )
         return response.data[0].embedding
-    except Exception as exc:
-        logger.warning("Failed to embed query '%s': %s", query[:50], exc)
+    except Exception:
+        logger.warning("Could not embed search query, using keyword fallback")
         return None
 
 
 # ─── Endpoint ─────────────────────────────────────────────────────────────────
+
+
+class HistoryItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    query: str
+    mode: str
+    result_count: int
+    created_at: datetime
+
+
+organisation = require_role(UserRole.ORGANISATION)
+
+
+@router.get("/history", response_model=list[HistoryItem])
+async def history(user: User = Depends(organisation), db: AsyncSession = Depends(get_db)):
+    return list(await db.scalars(
+        select(SearchHistory).where(SearchHistory.owner_id == user.id)
+        .order_by(SearchHistory.id.desc()).limit(20)
+    ))
+
+
+@router.delete("/history", status_code=204)
+async def clear_history(user: User = Depends(organisation), db: AsyncSession = Depends(get_db)):
+    await db.execute(delete(SearchHistory).where(SearchHistory.owner_id == user.id))
+    await db.commit()
+
+
+async def _remember(db: AsyncSession, owner: int, query: str, mode: str, count: int):
+    db.add(SearchHistory(owner_id=owner, query=query, mode=mode, result_count=count))
+    await db.flush()
+    recent = (select(SearchHistory.id).where(SearchHistory.owner_id == owner)
+              .order_by(SearchHistory.id.desc()).limit(20))
+    await db.execute(delete(SearchHistory).where(
+        SearchHistory.owner_id == owner, SearchHistory.id.not_in(recent)
+    ).execution_options(synchronize_session=False))
+    await db.commit()
+
+
+@router.post("/keyword", response_model=list[PatentPublicOut])
+async def keyword_search(
+    body: SemanticSearchRequest,
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(organisation),
+    db: AsyncSession = Depends(get_db),
+):
+    results = await search_listed(db, body.query, body.top_k, offset)
+    if offset == 0:
+        await _remember(db, user.id, body.query, "keyword", len(results))
+    return results
 
 
 @router.post("/semantic", response_model=list[SemanticResult])
@@ -97,6 +151,13 @@ async def semantic_search(
     Only LISTED patents are returned.
     """
 
+    results = await _semantic_results(body, db)
+    if user.role == UserRole.ORGANISATION:
+        await _remember(db, user.id, body.query, "semantic", len(results))
+    return results
+
+
+async def _semantic_results(body: SemanticSearchRequest, db: AsyncSession) -> list[SemanticResult]:
     # 1. Try to embed the query
     query_vector = await _embed_query(body.query)
 
@@ -145,24 +206,7 @@ async def semantic_search(
 
 async def _keyword_fallback(query: str, top_k: int, db: AsyncSession) -> list[SemanticResult]:
     """ILIKE keyword search when embeddings are unavailable."""
-    from sqlalchemy import or_
-
-    term = f"%{query.strip()}%"
-    result = await db.execute(
-        select(Patent)
-        .where(
-            Patent.status == PatentStatus.LISTED,
-            or_(
-                Patent.title.ilike(term),
-                Patent.description.ilike(term),
-                Patent.keywords.ilike(term),
-                Patent.ai_summary.ilike(term),
-            ),
-        )
-        .order_by(Patent.created_at.desc())
-        .limit(top_k)
-    )
-    patents = result.scalars().all()
+    patents = await search_listed(db, query, top_k, 0)
     return [
         SemanticResult(
             patent=PatentPublicOut.model_validate(p),

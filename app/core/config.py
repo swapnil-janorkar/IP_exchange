@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
     cookie_secure: bool = False  # True in production (HTTPS only)
 
+    # Notifications. Leaving the host unset enables inbox-only delivery.
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str = "IP Exchange <noreply@example.com>"
+    smtp_starttls: bool = True
+    frontend_url: str = "http://localhost:3000"
+
     # --- AI providers (Phase 5) ---
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None

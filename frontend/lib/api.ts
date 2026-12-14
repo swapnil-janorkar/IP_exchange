@@ -142,6 +142,8 @@ export interface AdminDealSummary extends DealSummary {
   document_count: number
   pending_doc_requests: number
   esign_status: ESignStatus | null
+  awaiting_admin: number
+  awaiting_parties: number
 }
 
 export interface AuditLogEntry {
@@ -188,12 +190,15 @@ async function request<T>(
 
   const res = await fetch(`${API_BASE}${path}`, {
     ...fetchOptions,
+    signal: fetchOptions.signal ?? (!fetchOptions.method ? AbortSignal.timeout(12000) : undefined),
     headers,
   })
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))
     throw new Error(
+      res.status === 401 ? "Session expired. Sign out and sign in again." :
+      Array.isArray(data?.detail) ? data.detail.map((d: { msg: string }) => d.msg).join(", ") :
       data?.detail ?? `Request failed: ${res.status} ${res.statusText}`
     )
   }
@@ -566,6 +571,63 @@ export const adminGetAuditLogs = (
   if (params?.limit) qs.set("limit", String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ""
   return request<AuditLogEntry[]>(`/admin/audit-logs${suffix}`, { token })
+}
+
+export async function allPatents(token: string, load: typeof getMyPatents) {
+  const results: Patent[] = []
+  for (let offset = 0; ; offset += 100) {
+    const page = await load(token, 100, offset)
+    results.push(...page)
+    if (page.length < 100) return results
+  }
+}
+
+export type HistoryItem = {
+  id: number
+  query: string
+  mode: "keyword" | "semantic"
+  result_count: number
+  created_at: string
+}
+
+export const getHistory = (token: string) => request<HistoryItem[]>("/search/history", { token })
+
+export const clearHistory = (token: string) =>
+  request<void>("/search/history", { token, method: "DELETE" })
+
+export const keywordSearch = (token: string, query: string, top_k: number, offset = 0) =>
+  request<ListedPatent[]>(`/search/keyword?offset=${offset}`, {
+    token, method: "POST", body: JSON.stringify({ query, top_k }),
+  })
+
+export type InboxItem = {
+  id: number
+  event: string
+  message: string
+  path: string
+  read_at: string | null
+  created_at: string
+}
+
+export const getInbox = (token: string) =>
+  request<{ unread: number; items: InboxItem[] }>("/notifications", { token })
+
+export const readNotification = (id: number, token: string) =>
+  request<void>(`/notifications/${id}/read`, { token, method: "PATCH" })
+
+export const readAllNotifications = (through: number, token: string) =>
+  request<void>(`/notifications/read-all?through=${through}`, { token, method: "PATCH" })
+
+export async function downloadProof(patentId: number, doc: PatentDocument, token: string) {
+  const res = await fetch(`${API_BASE}/patents/${patentId}/documents/${doc.id}/download`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (!res.ok) throw new Error("This proof document is unavailable.")
+  const link = document.createElement("a")
+  link.href = URL.createObjectURL(await res.blob())
+  link.download = doc.file_name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000)
 }
 
 

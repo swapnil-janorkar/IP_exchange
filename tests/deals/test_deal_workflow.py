@@ -365,6 +365,9 @@ async def test_full_deal_lifecycle_doc_requests_esign_completion_and_audit_trail
     assert es_create.status_code == 201, es_create.text
     esign_id = es_create.json()["id"]
     assert es_create.json()["status"] == "pending_admin"
+    queue = (await client.get("/admin/deals?status=pending_signature")).json()
+    assert len(queue) == 1 and queue[0]["awaiting_admin"] == 1
+    assert queue[0]["nda_complete"] and queue[0]["awaiting_parties"] == 0
 
     # Parties cannot sign while PENDING_ADMIN
     identity["user"] = organisation
@@ -375,6 +378,8 @@ async def test_full_deal_lifecycle_doc_requests_esign_completion_and_audit_trail
     es_init = await client.post(f"/admin/esign-requests/{esign_id}/initiate", json={})
     assert es_init.status_code == 200
     assert es_init.json()["status"] == "pending_parties"
+    queue = (await client.get("/admin/deals?status=pending_signature")).json()
+    assert queue[0]["awaiting_parties"] == 1 and queue[0]["awaiting_admin"] == 0
 
     # Cannot complete deal before both parties sign
     assert (await client.post(f"/admin/deals/{deal_id}/complete")).status_code == 409
@@ -414,6 +419,10 @@ async def test_full_deal_lifecycle_doc_requests_esign_completion_and_audit_trail
     )
     assert complete_resp.status_code == 200, complete_resp.text
     assert complete_resp.json()["status"] == "completed"
+    admin_inbox = (await client.get("/notifications")).json()["items"]
+    assert {"nda_complete", "esign_rejected", "esign_signed", "deal_signed"} <= {
+        item["event"] for item in admin_inbox
+    }
 
     await db_session.refresh(patent)
     assert patent.status == PatentStatus.SOLD
@@ -425,6 +434,12 @@ async def test_full_deal_lifecycle_doc_requests_esign_completion_and_audit_trail
 
     # Patent must be removed from browse, keyword fallback search, public detail, and new deal creation
     identity["user"] = organisation
+    inbox = (await client.get("/notifications")).json()["items"]
+    assert {"nda_uploaded", "document_shared", "document_approved", "document_declined",
+            "esign_requested", "deal_signed", "deal_completed"} <= {item["event"] for item in inbox}
+    assert all(item["path"] == f"/deals/{deal_id}" for item in inbox)
+    mine = (await client.get("/deals/mine")).json()
+    assert [deal["id"] for deal in mine] == [deal_id] and mine[0]["nda_complete"]
     browse_resp = await client.get("/patents")
     assert browse_resp.status_code == 200
     assert all(p["id"] != patent.id for p in browse_resp.json())

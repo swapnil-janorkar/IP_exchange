@@ -2,7 +2,6 @@
 
 import React, { useState } from "react"
 import { Mail, Lock, Eye, EyeOff, User, AlertCircle, CheckCircle2 } from "lucide-react"
-import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent } from "@/components/ui/card"
@@ -82,7 +81,6 @@ function PasswordStrength({ password }: { password: string }) {
 }
 
 export default function SignUpForm({
-  onSuccess,
   onSignIn,
   isLoading = false,
   error,

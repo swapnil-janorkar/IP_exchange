@@ -5,6 +5,8 @@ FastAPI + Postgres(pgvector) + Redis. Modular monolith: each domain
 self-contained package under `app/`, so two people can build
 different modules without touching the same files.
 
+See the [live dashboard handoff](docs/live-dashboards.md) for role acceptance criteria, refresh behaviour, the email and in-app notification matrix, rollout steps and the responsive review.
+
 ## Local setup
 
 ```bash

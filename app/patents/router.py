@@ -2,19 +2,22 @@
 Patents CRUD API.
 
 Ownership rule enforced throughout: a patent can only be edited by
-its owner (or an admin), and only while it's in DRAFT or REJECTED
+its owner (or an admin), and only while it's in draft, rejected or awaiting information
 status — once submitted, it's locked until the admin acts on it.
 """
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from pathlib import Path
+from fastapi.responses import FileResponse
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 import uuid
 from app.core.audit_service import record_audit_log
 from app.core.database import get_db
+from app.notifications.service import notify_patent
 from app.auth.dependencies import get_current_user
-from app.auth.models import User
+from app.auth.models import User, UserRole
+from app.auth.rbac import require_role
 from app.patents.models import Patent, PatentStatus
 from app.patents.exchange_models import Document, DocumentType
 from app.patents.schemas import (
@@ -28,7 +31,7 @@ from app.core.validators import validate_patent_document
 
 router = APIRouter()
 
-EDITABLE_STATUSES = {PatentStatus.DRAFT, PatentStatus.REJECTED}
+EDITABLE_STATUSES = {PatentStatus.DRAFT, PatentStatus.REJECTED, PatentStatus.ADDITIONAL_INFO_REQUESTED}
 
 # Directory where proof documents are stored (relative to project root)
 _UPLOAD_DIR = Path("documents") / "patents"
@@ -49,7 +52,7 @@ async def _get_owned_patent(patent_id: int, user: User, db: AsyncSession) -> Pat
 async def create_patent(
     body: PatentCreate,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role(UserRole.INNOVATOR)),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
     patent = Patent(
@@ -90,6 +93,10 @@ async def browse_listed_patents(
     Only LISTED patents are publicly discoverable.
     """
 
+    return await search_listed(db, q, limit, offset)
+
+
+async def search_listed(db: AsyncSession, q: str | None, limit: int, offset: int) -> list[Patent]:
     query = select(Patent).where(
         Patent.status == PatentStatus.LISTED
     )
@@ -108,7 +115,7 @@ async def browse_listed_patents(
 
     query = (
         query
-        .order_by(Patent.created_at.desc())
+        .order_by(Patent.created_at.desc(), Patent.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -123,14 +130,14 @@ async def browse_listed_patents(
 async def list_my_patents(
     limit: int = Query(default=20, le=100),
     offset: int = Query(default=0, ge=0),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role(UserRole.INNOVATOR)),
     db: AsyncSession = Depends(get_db),
 ) -> list[Patent]:
     """All of the current user's patents, any status — their own dashboard."""
     result = await db.execute(
         select(Patent)
         .where(Patent.owner_id == user.id)
-        .order_by(Patent.created_at.desc())
+        .order_by(Patent.created_at.desc(), Patent.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -192,7 +199,7 @@ async def upload_proof_document(
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
     """
-    Upload a PDF proof document for a patent (DRAFT or REJECTED status only).
+    Upload a PDF proof document for a patent (draft, rejected or awaiting information status only).
     Multiple calls allowed — each PDF is stored and tracked in the documents table.
 
     Validation enforced server-side:
@@ -293,6 +300,23 @@ async def list_patent_documents(
     ]
 
 
+@router.get("/{patent_id}/documents/{doc_id}/download")
+async def download_proof(
+    patent_id: int,
+    doc_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await _get_owned_patent(patent_id, user, db)
+    doc = await db.get(Document, doc_id)
+    if not doc or doc.patent_id != patent_id or not doc.storage_url.startswith("/documents/patents/"):
+        raise HTTPException(404, "Proof document not found")
+    path = (_UPLOAD_DIR / Path(doc.storage_url).name).resolve()
+    if path.parent != _UPLOAD_DIR.resolve() or not path.is_file():
+        raise HTTPException(404, "Proof document unavailable")
+    return FileResponse(path, media_type="application/pdf", filename=doc.file_name)
+
+
 @router.delete("/{patent_id}/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_patent_document(
     patent_id: int,
@@ -301,7 +325,7 @@ async def delete_patent_document(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Delete a specific document from a patent (DRAFT or REJECTED only)."""
+    """Delete a specific document from a patent (draft, rejected or awaiting information only)."""
     patent = await _get_owned_patent(patent_id, user, db)
 
     if patent.status not in EDITABLE_STATUSES:
@@ -349,10 +373,10 @@ async def submit_for_verification(
     patent_id: int,
     body: PatentSubmitForVerification,
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role(UserRole.INNOVATOR)),
     db: AsyncSession = Depends(get_db),
 ) -> Patent:
-    """DRAFT/REJECTED -> PENDING_VERIFICATION. Verification track picks it up from here.
+    """Editable patent -> PENDING_VERIFICATION. Verification track picks it up from here.
 
     If body.proof_document_url is provided it updates the stored URL.
     If omitted the patent's existing proof_document_url (from upload-document)
@@ -389,6 +413,7 @@ async def submit_for_verification(
         detail=f"Submitted patent #{patent.id} ('{patent.title}') for admin verification.",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -403,7 +428,7 @@ async def delete_patent(
     db: AsyncSession = Depends(get_db),
 ) -> None:
     patent = await _get_owned_patent(patent_id, user, db)
-    if patent.status not in EDITABLE_STATUSES:
+    if patent.status not in {PatentStatus.DRAFT, PatentStatus.REJECTED}:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             f"Cannot delete a patent in '{patent.status.value}' status",

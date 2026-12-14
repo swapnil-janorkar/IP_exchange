@@ -8,6 +8,8 @@ from app.core.config import settings
 from app.core.database import Base
 
 # Import models so SQLAlchemy registers them with Base.metadata.
+from app.notifications.models import Notification  # noqa: F401
+from app.search.models import SearchHistory  # noqa: F401
 from app.auth.models import User  # noqa: F401
 from app.patents.models import Patent  # noqa: F401
 

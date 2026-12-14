@@ -1,6 +1,6 @@
 "use client"
 
-import React, { useState, useEffect, useCallback } from "react"
+import React, { useState, useCallback, useRef, useEffect } from "react"
 import {
   Shield,
   CheckCircle2,
@@ -9,23 +9,18 @@ import {
   AlertCircle,
   Loader2,
   FileText,
-  RefreshCw,
   Eye,
-  Tag,
-  ClipboardList,
   ChevronDown,
   ChevronUp,
-  ExternalLink,
   MessageSquare,
   Sparkles,
   TrendingUp,
   CircleDot,
-  Download,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import {
-  getVerificationQueue,
+  allPatents, getVerificationQueue,
   getPatentDocuments,
   approvePatent,
   rejectPatent,
@@ -33,11 +28,12 @@ import {
   requestPatentInfo,
   markPatentSold,
   type Patent,
-  type PatentDocument,
 } from "@/lib/api"
 import { StatusBadge } from "./patent-listing-form"
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+import { useLiveQuery } from "@/lib/use-live-query"
+import { RefreshStatus } from "@/components/refresh-status"
+import { ProofDownload } from "@/components/patents/proof-download"
 
 // ─── Workflow status order for display ───────────────────────────────────────
 
@@ -59,12 +55,15 @@ function ModalBase({
   onClose: () => void
   children: React.ReactNode
 }) {
+  const modal = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const el = modal.current!
+    el.showModal()
+    return () => el.close()
+  }, [])
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "hsl(222 20% 7% / 0.85)", backdropFilter: "blur(8px)" }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
-    >
+    <dialog ref={modal} aria-labelledby="review-heading" onCancel={onClose}
+      className="m-auto max-h-[90dvh] w-[calc(100%_-_2rem)] max-w-md overflow-y-auto rounded-2xl bg-card text-foreground backdrop:bg-black/70">
       <div
         className="w-full max-w-md rounded-2xl p-6 flex flex-col gap-5 animate-scale-in"
         style={{
@@ -75,7 +74,7 @@ function ModalBase({
       >
         {children}
       </div>
-    </div>
+    </dialog>
   )
 }
 
@@ -84,12 +83,14 @@ function ModalBase({
 function RejectModal({
   patent,
   onConfirm,
+  error,
   onCancel,
   isLoading,
 }: {
   patent: Patent
   onConfirm: (reason: string) => void
   onCancel: () => void
+  error: string | null
   isLoading: boolean
 }) {
   const [reason, setReason] = useState("")
@@ -103,7 +104,7 @@ function RejectModal({
           <XCircle className="h-5 w-5" />
         </div>
         <div>
-          <h3 className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>Reject Patent</h3>
+          <h3 id="review-heading" className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>Reject Patent</h3>
           <p className="text-xs opacity-50 mt-0.5 leading-relaxed">
             Provide a clear reason so the innovator knows what to fix before resubmitting.
           </p>
@@ -117,10 +118,10 @@ function RejectModal({
       </div>
 
       <div className="flex flex-col gap-2">
-        <label className="text-xs font-semibold" style={{ color: "hsl(210 40% 75%)" }}>
+        <label htmlFor="review-feedback" className="text-xs font-semibold" style={{ color: "hsl(210 40% 75%)" }}>
           Rejection Reason <span style={{ color: "hsl(0 84% 60%)" }}>*</span>
         </label>
-        <textarea
+        <textarea id="review-feedback"
           value={reason}
           onChange={(e) => setReason(e.target.value)}
           placeholder="e.g. Missing proof of filing, description too vague, duplicate submission…"
@@ -145,7 +146,8 @@ function RejectModal({
         )}
       </div>
 
-      <div className="flex gap-3 justify-end pt-1">
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      <div className="flex flex-wrap gap-3 justify-end pt-1">
         <Button variant="ghost" onClick={onCancel} disabled={isLoading}>Cancel</Button>
         <Button
           onClick={() => onConfirm(reason.trim())}
@@ -164,12 +166,14 @@ function RejectModal({
 function RequestInfoModal({
   patent,
   onConfirm,
+  error,
   onCancel,
   isLoading,
 }: {
   patent: Patent
   onConfirm: (message: string) => void
   onCancel: () => void
+  error: string | null
   isLoading: boolean
 }) {
   const [message, setMessage] = useState("")
@@ -183,7 +187,7 @@ function RequestInfoModal({
           <MessageSquare className="h-5 w-5" />
         </div>
         <div>
-          <h3 className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>Request Additional Information</h3>
+          <h3 id="review-heading" className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>Request Additional Information</h3>
           <p className="text-xs opacity-50 mt-0.5 leading-relaxed">
             Ask the innovator to provide more information before you can approve.
           </p>
@@ -197,10 +201,10 @@ function RequestInfoModal({
       </div>
 
       <div className="flex flex-col gap-2">
-        <label className="text-xs font-semibold" style={{ color: "hsl(210 40% 75%)" }}>
+        <label htmlFor="review-feedback" className="text-xs font-semibold" style={{ color: "hsl(210 40% 75%)" }}>
           Information Requested <span style={{ color: "hsl(0 84% 60%)" }}>*</span>
         </label>
-        <textarea
+        <textarea id="review-feedback"
           value={message}
           onChange={(e) => setMessage(e.target.value)}
           placeholder="e.g. Please provide the official filing number and jurisdiction. Also attach a notarized copy of the grant certificate…"
@@ -225,7 +229,8 @@ function RequestInfoModal({
         )}
       </div>
 
-      <div className="flex gap-3 justify-end pt-1">
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      <div className="flex flex-wrap gap-3 justify-end pt-1">
         <Button variant="ghost" onClick={onCancel} disabled={isLoading}>Cancel</Button>
         <Button
           onClick={() => onConfirm(message.trim())}
@@ -254,9 +259,9 @@ function StatusFlowDiagram({ currentStatus }: { currentStatus: string }) {
             <div
               className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium transition-all"
               style={{
-                background: isActive ? `${s.color}22` : isPast ? "hsl(142 71% 55%/0.08)" : "transparent",
+                background: isActive ? `color-mix(in srgb, ${s.color} 14%, transparent)` : isPast ? "hsl(142 71% 55%/0.08)" : "transparent",
                 color: isActive ? s.color : isPast ? "hsl(142 71% 55%)" : "hsl(215 20% 40%)",
-                border: `1px solid ${isActive ? `${s.color}44` : isPast ? "hsl(142 71% 55%/0.2)" : "hsl(222 16% 20%)"}`,
+                border: `1px solid ${isActive ? s.color : isPast ? "hsl(142 71% 55%/0.2)" : "hsl(222 16% 20%)"}`,
               }}
             >
               {isActive && <CircleDot className="h-3 w-3" />}
@@ -275,17 +280,9 @@ function StatusFlowDiagram({ currentStatus }: { currentStatus: string }) {
 // ─── Patent Queue Card ────────────────────────────────────────────────────────
 
 function PatentDocumentList({ patent, token }: { patent: Patent; token: string }) {
-  const [docs, setDocs] = useState<PatentDocument[]>([])
-  const [loading, setLoading] = useState(false)
-
-  useEffect(() => {
-    setLoading(true)
-    getPatentDocuments(patent.id, token)
-      .then(setDocs)
-      .catch(() => {})
-      .finally(() => setLoading(false))
-  }, [patent.id, token])
-
+  const { data: docs = [], loading, error } =
+    useLiveQuery(useCallback(() => getPatentDocuments(patent.id, token), [patent.id, token]))
+  if (error) return <p role="alert" className="text-sm text-amber-300">{error}</p>
   if (loading) return <div className="flex items-center gap-2 py-1 opacity-40"><Loader2 className="h-3.5 w-3.5 animate-spin" /><span className="text-xs">Loading documents…</span></div>
   if (docs.length === 0) {
     return (
@@ -303,15 +300,7 @@ function PatentDocumentList({ patent, token }: { patent: Patent; token: string }
           <FileText className="h-4 w-4 shrink-0" style={{ color: "hsl(142 71% 55%)" }} />
           <span className="text-xs font-medium flex-1 truncate" style={{ color: "hsl(142 71% 55%)" }}>{doc.file_name}</span>
           <span className="text-xs opacity-40">{(doc.size_bytes / (1024 * 1024)).toFixed(1)} MB</span>
-          <a
-            href={`${API_BASE}${doc.storage_url}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1 text-xs font-semibold transition-opacity hover:opacity-70"
-            style={{ color: "hsl(142 71% 55%)" }}
-          >
-            View <ExternalLink className="h-3 w-3" />
-          </a>
+          <ProofDownload patentId={patent.id} doc={doc} token={token} />
         </div>
       ))}
     </div>
@@ -367,7 +356,7 @@ function PatentQueueCard({
         <div className="flex-1 min-w-0">
           <div className="flex items-start justify-between gap-3 flex-wrap">
             <div className="min-w-0">
-              <p className="font-bold text-sm truncate" style={{ color: "hsl(210 40% 98%)" }}>{patent.title}</p>
+              <p className="font-bold text-sm" style={{ color: "hsl(210 40% 98%)" }}>{patent.title}</p>
               <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                 <span className="text-xs opacity-40 font-mono">#{patent.id}</span>
                 <span className="opacity-20">·</span>
@@ -394,8 +383,8 @@ function PatentQueueCard({
         </div>
 
         <button
-          onClick={() => setExpanded((v) => !v)}
-          className="opacity-40 hover:opacity-70 transition-opacity shrink-0"
+          aria-expanded={expanded} aria-label={`Toggle details for ${patent.title}`} onClick={() => setExpanded((v) => !v)}
+          className="ipx-control p-2 opacity-40 hover:opacity-70 transition-opacity shrink-0"
         >
           {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
         </button>
@@ -452,7 +441,7 @@ function PatentQueueCard({
         style={{ borderTop: "1px solid hsl(222 16% 14%)" }}
       >
         <button
-          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded} aria-label={`Toggle details for ${patent.title}`} onClick={() => setExpanded((v) => !v)}
           className="flex items-center gap-1.5 text-xs font-semibold opacity-40 hover:opacity-70 transition-opacity"
         >
           <Eye className="h-3.5 w-3.5" />
@@ -550,36 +539,6 @@ function PatentQueueCard({
   )
 }
 
-// ─── Stats Bar ────────────────────────────────────────────────────────────────
-
-function StatsBar({ patents }: { patents: Patent[] }) {
-  const pending = patents.filter((p) => p.status === "pending_verification").length
-  const infoReq = patents.filter((p) => p.status === "additional_info_requested").length
-  const verified = patents.filter((p) => p.status === "verified").length
-  const listed = patents.filter((p) => p.status === "listed").length
-
-  const stats = [
-    { label: "Pending Review", value: pending,  color: "hsl(38 92% 60%)",  icon: <ClipboardList className="h-4 w-4" /> },
-    { label: "Info Requested", value: infoReq,  color: "hsl(280 70% 65%)", icon: <MessageSquare  className="h-4 w-4" /> },
-    { label: "Verified",       value: verified, color: "hsl(142 71% 55%)", icon: <CheckCircle2   className="h-4 w-4" /> },
-    { label: "Listed",         value: listed,   color: "hsl(243 75% 65%)", icon: <Shield         className="h-4 w-4" /> },
-  ]
-
-  return (
-    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-      {stats.map((s) => (
-        <div key={s.label} className="rounded-2xl p-4 flex flex-col gap-2" style={{ background: "hsl(222 18% 10%)", border: "1px solid hsl(222 16% 18%)" }}>
-          <div className="flex items-center gap-2" style={{ color: s.color }}>
-            {s.icon}
-            <span className="text-xs font-semibold uppercase tracking-wider opacity-70">{s.label}</span>
-          </div>
-          <p className="text-2xl font-black" style={{ color: s.color }}>{s.value}</p>
-        </div>
-      ))}
-    </div>
-  )
-}
-
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 type FilterTab = "all" | "pending_verification" | "additional_info_requested" | "verified" | "listed"
@@ -589,31 +548,21 @@ interface AdminVerificationQueueProps {
 }
 
 export default function AdminVerificationQueue({ token }: AdminVerificationQueueProps) {
-  const [patents, setPatents] = useState<Patent[]>([])
-  const [isLoading, setIsLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const queue = useLiveQuery(useCallback(() => allPatents(token, getVerificationQueue), [token]))
+  const { data: patents = [], loading: isLoading } = queue
+  const [actionError, setError] = useState<string | null>(null)
+  const error = actionError || queue.error
   const [actionLoading, setActionLoading] = useState<number | null>(null)
   const [rejectTarget, setRejectTarget] = useState<Patent | null>(null)
   const [infoTarget, setInfoTarget] = useState<Patent | null>(null)
   const [filter, setFilter] = useState<FilterTab>("all")
 
-  const loadQueue = useCallback(async () => {
-    setIsLoading(true); setError(null)
-    try {
-      const queue = await getVerificationQueue(token, 100, 0)
-      setPatents(queue)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load verification queue.")
-    } finally { setIsLoading(false) }
-  }, [token])
-
-  useEffect(() => { loadQueue() }, [loadQueue])
-
   const handleApprove = async (patent: Patent) => {
+    setError(null)
     setActionLoading(patent.id)
     try {
-      const updated = await approvePatent(patent.id, token)
-      setPatents((prev) => prev.map((p) => (p.id === patent.id ? updated : p)))
+      await approvePatent(patent.id, token)
+      await queue.refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : "Approval failed.")
     } finally { setActionLoading(null) }
@@ -621,10 +570,11 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
 
   const handleRejectConfirm = async (reason: string) => {
     if (!rejectTarget) return
+    setError(null)
     setActionLoading(rejectTarget.id)
     try {
-      const updated = await rejectPatent(rejectTarget.id, reason, token)
-      setPatents((prev) => prev.filter((p) => p.id !== updated.id))
+      await rejectPatent(rejectTarget.id, reason, token)
+      await queue.refresh()
       setRejectTarget(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Rejection failed.")
@@ -633,10 +583,11 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
 
   const handleRequestInfoConfirm = async (message: string) => {
     if (!infoTarget) return
+    setError(null)
     setActionLoading(infoTarget.id)
     try {
-      const updated = await requestPatentInfo(infoTarget.id, message, token)
-      setPatents((prev) => prev.map((p) => (p.id === infoTarget.id ? updated : p)))
+      await requestPatentInfo(infoTarget.id, message, token)
+      await queue.refresh()
       setInfoTarget(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send info request.")
@@ -644,34 +595,39 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
   }
 
   const handleList = async (patent: Patent) => {
+    setError(null)
     setActionLoading(patent.id)
     try {
-      const updated = await listPatent(patent.id, token)
-      setPatents((prev) => prev.map((p) => (p.id === patent.id ? updated : p)))
+      await listPatent(patent.id, token)
+      await queue.refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to publish patent.")
     } finally { setActionLoading(null) }
   }
 
   const handleMarkSold = async (patent: Patent) => {
+    if (!window.confirm(`Mark patent #${patent.id} as sold and remove it from search?`)) return
+    setError(null)
     setActionLoading(patent.id)
     try {
-      const updated = await markPatentSold(patent.id, token)
-      setPatents((prev) => prev.map((p) => (p.id === patent.id ? updated : p)))
+      await markPatentSold(patent.id, token)
+      await queue.refresh()
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to mark as sold.")
     } finally { setActionLoading(null) }
   }
 
   const FILTER_TABS: { key: FilterTab; label: string }[] = [
-    { key: "all",                       label: "All" },
+    { key: "all",                       label: "All submissions" },
     { key: "pending_verification",      label: "Pending" },
     { key: "additional_info_requested", label: "Info Requested" },
     { key: "verified",                  label: "Verified → Publish" },
     { key: "listed",                    label: "Listed → Sold" },
   ]
 
-  const filtered = filter === "all" ? patents : patents.filter((p) => p.status === filter)
+  const filtered = filter === "all"
+    ? [...patents].sort((a, b) => Number(a.status === "listed") - Number(b.status === "listed"))
+    : patents.filter(p => p.status === filter)
 
   const badgeCount = (key: FilterTab) =>
     key === "all" ? patents.length : patents.filter((p) => p.status === key).length
@@ -687,9 +643,9 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
   return (
     <div className="w-full max-w-4xl mx-auto px-4 py-8">
       {/* Header */}
-      <div className="flex items-start justify-between gap-4 mb-6 animate-float-up">
+      <div className="flex flex-wrap items-start justify-between gap-4 mb-6 animate-float-up">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65%/0.15)", color: "hsl(243 75% 65%)" }}>
+          <div className="h-10 w-10 shrink-0 rounded-xl flex items-center justify-center" style={{ background: "hsl(243 75% 65%/0.15)", color: "hsl(243 75% 65%)" }}>
             <Shield className="h-5 w-5" />
           </div>
           <div>
@@ -699,14 +655,8 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
             <p className="text-sm opacity-50">Review, approve, and manage patent submissions</p>
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={loadQueue} disabled={isLoading}>
-          <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? "animate-spin" : ""}`} />
-          Refresh
-        </Button>
+        <RefreshStatus query={queue} />
       </div>
-
-      {/* Stats */}
-      {!isLoading && patents.length > 0 && <StatsBar patents={patents} />}
 
       {/* Error */}
       {error && (
@@ -716,35 +666,15 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
         </div>
       )}
 
-      {/* Filter tabs */}
-      {!isLoading && patents.length > 0 && (
-        <div className="flex gap-2 mb-5 flex-wrap">
-          {FILTER_TABS.map((tab) => {
-            const active = filter === tab.key
-            const count = badgeCount(tab.key)
-            return (
-              <button
-                key={tab.key}
-                onClick={() => setFilter(tab.key)}
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold transition-all duration-200 flex items-center gap-1.5"
-                style={{
-                  background: active ? "hsl(243 75% 65%/0.15)" : "transparent",
-                  color: active ? "hsl(243 75% 75%)" : "hsl(215 20% 50%)",
-                  border: `1px solid ${active ? "hsl(243 75% 65%/0.4)" : "hsl(222 16% 20%)"}`,
-                }}
-              >
-                {tab.label}
-                {count > 0 && (
-                  <span
-                    className="px-1.5 py-0.5 rounded-full text-xs"
-                    style={{ background: `${badgeColor[tab.key]}22`, color: badgeColor[tab.key] }}
-                  >
-                    {count}
-                  </span>
-                )}
-              </button>
-            )
-          })}
+      {queue.data && (
+        <div role="group" aria-label="Filter verification queue" className="mb-6 grid grid-cols-2 gap-2 sm:grid-cols-5">
+          {FILTER_TABS.map(tab => (
+            <button key={tab.key} onClick={() => setFilter(tab.key)} aria-pressed={tab.key === filter}
+              className="rounded-xl border bg-card px-3 py-3 text-left hover:border-violet-400 aria-pressed:border-violet-400 aria-pressed:bg-violet-500/15 first:col-span-2 sm:first:col-span-1">
+              <span className="block text-xs text-slate-300">{tab.label}</span>
+              <span className="block text-xl font-bold" style={{ color: badgeColor[tab.key] }}>{badgeCount(tab.key)}</span>
+            </button>
+          ))}
         </div>
       )}
 
@@ -759,7 +689,7 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
       )}
 
       {/* Empty state */}
-      {!isLoading && filtered.length === 0 && (
+      {!isLoading && !error && filtered.length === 0 && (
         <Card className="glass-card border-0">
           <CardContent className="p-12 flex flex-col items-center gap-4 text-center">
             <div className="h-16 w-16 rounded-2xl flex items-center justify-center" style={{ background: "hsl(142 71% 55%/0.1)", color: "hsl(142 71% 55%)" }}>
@@ -788,9 +718,9 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
                 patent={patent}
                 token={token}
                 onApprove={() => handleApprove(patent)}
-                onReject={() => setRejectTarget(patent)}
+                onReject={() => { setError(null); setRejectTarget(patent) }}
                 onList={() => handleList(patent)}
-                onRequestInfo={() => setInfoTarget(patent)}
+                onRequestInfo={() => { setError(null); setInfoTarget(patent) }}
                 onMarkSold={() => handleMarkSold(patent)}
                 actionLoading={actionLoading === patent.id}
               />
@@ -832,6 +762,7 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
       {rejectTarget && (
         <RejectModal
           patent={rejectTarget}
+          error={actionError}
           onConfirm={handleRejectConfirm}
           onCancel={() => setRejectTarget(null)}
           isLoading={actionLoading === rejectTarget.id}
@@ -840,6 +771,7 @@ export default function AdminVerificationQueue({ token }: AdminVerificationQueue
       {infoTarget && (
         <RequestInfoModal
           patent={infoTarget}
+          error={actionError}
           onConfirm={handleRequestInfoConfirm}
           onCancel={() => setInfoTarget(null)}
           isLoading={actionLoading === infoTarget.id}

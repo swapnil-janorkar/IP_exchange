@@ -7,8 +7,9 @@ casually, since others build on top of them.
 """
 
 from datetime import datetime
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.patents.models import PatentStatus
 
@@ -39,12 +40,23 @@ class PatentSubmitForVerification(BaseModel):
 
     proof_document_url is optional — if omitted the patent's existing
     proof_document_url (from a prior upload-document call) is used.
-    If provided it may be a relative path like /documents/patents/xxx.pdf
-    or a full HTTP/HTTPS URL — no strict URL-format validation applied
-    so that locally-stored files can be referenced by their storage path.
+    Explicit references must be PDFs at an upload path or an HTTP(S) URL.
     """
 
     proof_document_url: str | None = Field(default=None)
+
+    @field_validator("proof_document_url")
+    @classmethod
+    def validate_proof(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        url = urlsplit(value)
+        local = value.startswith("/documents/patents/") and ".." not in url.path
+        if not local and not (url.scheme in {"http", "https"} and url.hostname):
+            raise ValueError("Use an uploaded proof path or HTTP(S) URL.")
+        if not url.path.lower().endswith(".pdf"):
+            raise ValueError("Proof document must be a .pdf file.")
+        return value
 
 
 class PatentOut(BaseModel):

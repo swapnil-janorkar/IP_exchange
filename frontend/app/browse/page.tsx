@@ -1,15 +1,17 @@
 "use client"
 
-import { useRef, useState } from "react"
-import type { FormEvent, ReactNode } from "react"
+import { useCallback, useRef, useState } from "react"
+import type { ReactNode } from "react"
+import { localTime, useLiveQuery } from "@/lib/use-live-query"
+import { RefreshStatus } from "@/components/refresh-status"
 import Link from "next/link"
-import { AlertCircle, Bot, Loader2, Search, Sparkles, X, Zap } from "lucide-react"
+import { AlertCircle, Bot, History, RotateCcw, Loader2, Search, Sparkles, X, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { useAuth } from "@/contexts/auth-context"
 import {
-  getListedPatents,
+  keywordSearch, getHistory, clearHistory,
   semanticSearch,
   type ListedPatent,
   type SemanticResult,
@@ -151,9 +153,28 @@ export default function BrowsePage() {
   const nextOffset = useRef(0)
   const searchId = useRef(0)
 
-  const search = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const term = query.trim()
+  const token = user?.access_token ?? ""
+  const history = useLiveQuery(useCallback(() => getHistory(token), [token]), user?.role === "organisation")
+  const [clearing, setClearing] = useState(false)
+  const [showAll, setShowAll] = useState(false)
+  const [historyError, setHistoryError] = useState("")
+
+  async function removeHistory() {
+    if (!window.confirm("Clear your entire search history?")) return
+    setClearing(true)
+    setHistoryError("")
+    try {
+      await clearHistory(token)
+      await history.refresh()
+    } catch {
+      setHistoryError("Could not clear your history. Try again.")
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  const search = async (text: string, semantic: boolean) => {
+    const term = text.trim()
     if (term.length < 2) {
       setError("Enter at least 2 characters to search.")
       return
@@ -161,6 +182,8 @@ export default function BrowsePage() {
     if (!user) return
 
     const currentSearchId = ++searchId.current
+    setUseSemanticSearch(semantic)
+    setQuery(term)
     setActiveQuery(term)
     setHasSearched(true)
     setPatents([])
@@ -172,7 +195,7 @@ export default function BrowsePage() {
     nextOffset.current = 0
 
     try {
-      if (useSemanticSearch) {
+      if (semantic) {
         // ── Semantic path ─────────────────────────────────────────────
         const results: SemanticResult[] = await semanticSearch(term, user.access_token, PAGE_SIZE)
         if (currentSearchId !== searchId.current) return
@@ -189,7 +212,7 @@ export default function BrowsePage() {
         setHasMore(false) // semantic doesn't paginate (top-k)
       } else {
         // ── Keyword path ──────────────────────────────────────────────
-        const results = await getListedPatents(user.access_token, term, PAGE_SIZE)
+        const results = await keywordSearch(user.access_token, term, PAGE_SIZE)
         if (currentSearchId !== searchId.current) return
 
         setPatents(results)
@@ -198,6 +221,7 @@ export default function BrowsePage() {
         setHasMore(results.length === PAGE_SIZE)
         nextOffset.current = results.length
       }
+      void history.refresh()
     } catch (searchError) {
       if (currentSearchId === searchId.current) {
         setError(getErrorMessage(searchError))
@@ -213,7 +237,7 @@ export default function BrowsePage() {
     setIsLoadingMore(true)
     setError(null)
     try {
-      const results = await getListedPatents(
+      const results = await keywordSearch(
         user.access_token,
         activeQuery,
         PAGE_SIZE,
@@ -276,12 +300,6 @@ export default function BrowsePage() {
       <div className="mx-auto max-w-5xl px-4 py-12 sm:px-6">
         {/* Header */}
         <header className="mb-10 text-center">
-          <div className="mb-3 inline-flex items-baseline gap-2">
-            <span className="text-2xl font-black tracking-tighter text-gradient">IPX</span>
-            <span className="text-xs font-semibold uppercase tracking-[0.2em] opacity-40">
-              Discover IP
-            </span>
-          </div>
           <h1 className="text-3xl font-black tracking-tight sm:text-4xl">
             Find the right innovation
           </h1>
@@ -292,7 +310,7 @@ export default function BrowsePage() {
 
         {/* Search bar */}
         <form
-          onSubmit={search}
+          onSubmit={event => { event.preventDefault(); void search(query, useSemanticSearch) }}
           className="mx-auto mb-4 flex max-w-3xl flex-col gap-3 sm:flex-row"
           role="search"
         >
@@ -330,7 +348,7 @@ export default function BrowsePage() {
               </button>
             )}
           </div>
-          <Button type="submit" size="lg" disabled={isLoading} className="h-14 rounded-2xl">
+          <Button type="submit" size="lg" disabled={isLoading || clearing} className="h-14 rounded-2xl">
             {isLoading ? (
               <Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" />
             ) : (
@@ -341,14 +359,15 @@ export default function BrowsePage() {
         </form>
 
         {/* Semantic / keyword toggle */}
-        <div className="mx-auto mb-8 flex max-w-3xl items-center justify-between gap-4">
+        <div className="mx-auto mb-8 flex max-w-3xl flex-wrap items-center justify-between gap-3">
           <p className="text-xs opacity-40">
             {useSemanticSearch
-              ? "AI semantic search — matches concepts, not just keywords"
-              : "Keyword search — exact term matching"}
+              ? "Semantic search matches related concepts."
+              : "Keyword search matches text in the listing."}
           </p>
           <button
             type="button"
+            aria-pressed={useSemanticSearch}
             onClick={() => {
               setUseSemanticSearch((v) => !v)
               clearSearch()
@@ -407,17 +426,6 @@ export default function BrowsePage() {
         )}
 
         {/* Empty states */}
-        {!isLoading && !hasSearched && (
-          <SearchMessage
-            title="What are you looking for?"
-            description={
-              useSemanticSearch
-                ? "Describe the technology or problem in natural language. AI will find the best-matching patents."
-                : "Enter a keyword — technology, material, or application."
-            }
-          />
-        )}
-
         {!isLoading && hasSearched && !error && patents.length === 0 && (
           <SearchMessage
             title="No matching patents found"
@@ -498,6 +506,35 @@ export default function BrowsePage() {
             )}
           </section>
         )}
+        <section aria-label="Search history" className="glass-card mx-auto mt-8 max-w-3xl rounded-2xl px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 font-bold"><History size={18} className="text-violet-300" /> Recent searches</h2>
+            <RefreshStatus query={history} />
+          </div>
+          <p className="mb-3 text-xs text-slate-400">Your last 20 searches. Counts show the first page. Select a search to run it again.</p>
+          {(history.error || historyError) && <p role="alert" className="text-sm text-amber-200">{historyError || history.error}</p>}
+          {history.loading && <p className="py-3 text-sm text-slate-400">Loading history…</p>}
+          {history.data?.length === 0 && <p className="py-5 text-center text-sm text-slate-300">Your first search will appear here.</p>}
+          {history.data?.slice(0, showAll ? 20 : 5).map(item => (
+            <button key={item.id} disabled={isLoading || clearing}
+              onClick={() => { void search(item.query, item.mode === "semantic"); window.scrollTo(0, 0) }}
+              className="flex w-full items-center justify-between gap-3 border-t py-3 text-left text-sm hover:text-violet-300">
+              <span className="min-w-0">
+                <span className="block font-medium">{item.query}</span>
+                <span className="mt-1 block text-xs text-slate-400">
+                  {item.mode === "semantic" ? "Semantic" : "Keyword"} · {item.result_count} returned · {localTime(item.created_at)}
+                </span>
+              </span>
+              <RotateCcw size={16} className="shrink-0 text-violet-300" />
+            </button>
+          ))}
+          {!!history.data?.length && (
+            <div className="flex flex-wrap items-center justify-between border-t pt-2 text-xs">
+              {history.data.length > 5 && <button className="ipx-control" onClick={() => setShowAll(!showAll)}>{showAll ? "Show fewer" : "Show all searches"}</button>}
+              <button className="ipx-control ml-auto" disabled={clearing || isLoading} onClick={removeHistory}>Clear history</button>
+            </div>
+          )}
+        </section>
       </div>
     </main>
   )

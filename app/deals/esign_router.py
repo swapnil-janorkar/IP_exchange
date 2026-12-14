@@ -22,20 +22,19 @@ import hashlib
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
 from app.core.audit_service import record_audit_log
 from app.core.database import get_db
-from app.deals.service import get_nda_document, get_nda_signer_ids, has_completed_nda, resolve_document_path
+from app.notifications.service import notify_deal
+from app.deals.service import dashboard_deals, get_nda_document, get_nda_signer_ids, has_completed_nda, resolve_document_path
 from app.patents.exchange_models import (
     Deal,
     DealStatus,
-    DocRequestStatus,
     Document,
-    DocumentRequest,
     DocumentType,
     ESignRequest,
     ESignStatus,
@@ -135,61 +134,7 @@ async def admin_list_deals(
         query = query.where(Deal.status == status_filter)
     deals = list((await db.execute(query)).scalars().all())
 
-    rows: list[dict] = []
-    for deal in deals:
-        patent = await db.get(Patent, deal.patent_id)
-        seller = await db.get(User, deal.seller_id)
-        buyer = await db.get(User, deal.buyer_id)
-        nda = await get_nda_document(db, deal.id)
-        signer_ids = await get_nda_signer_ids(db, deal.id, nda.id) if nda is not None else set()
-
-        doc_count = (
-            await db.execute(
-                select(func.count(Document.id)).where(Document.deal_id == deal.id)
-            )
-        ).scalar_one()
-        pending_reqs = (
-            await db.execute(
-                select(func.count(DocumentRequest.id)).where(
-                    DocumentRequest.deal_id == deal.id,
-                    DocumentRequest.status == DocRequestStatus.PENDING,
-                )
-            )
-        ).scalar_one()
-        latest_esign = (
-            await db.execute(
-                select(ESignRequest)
-                .where(ESignRequest.deal_id == deal.id)
-                .order_by(ESignRequest.created_at.desc())
-                .limit(1)
-            )
-        ).scalars().first()
-
-        rows.append(
-            {
-                "id": deal.id,
-                "patent_id": deal.patent_id,
-                "seller_id": deal.seller_id,
-                "buyer_id": deal.buyer_id,
-                "status": deal.status,
-                "price_cents": deal.price_cents,
-                "currency": deal.currency,
-                "notes": deal.notes,
-                "created_at": deal.created_at,
-                "updated_at": deal.updated_at,
-                "patent_title": patent.title if patent else "Unknown patent",
-                "patent_status": patent.status.value if patent else "unknown",
-                "nda_document_id": nda.id if nda is not None else None,
-                "nda_signed_by": sorted(signer_ids),
-                "nda_complete": {deal.seller_id, deal.buyer_id}.issubset(signer_ids),
-                "seller_email": seller.email if seller else None,
-                "buyer_email": buyer.email if buyer else None,
-                "document_count": doc_count,
-                "pending_doc_requests": pending_reqs,
-                "esign_status": latest_esign.status if latest_esign else None,
-            }
-        )
-    return rows
+    return await dashboard_deals(db, deals, admin=True)
 
 
 @admin_router.post(
@@ -341,6 +286,7 @@ async def admin_initiate_esign(
         detail=f"Admin initiated e-sign #{esign.id} for deal #{esign.deal_id}; parties may now sign.",
         request=request,
     )
+    await notify_deal(db, deal, "esign_requested", _admin.id)
     await db.commit()
     await db.refresh(esign)
     return await build_esign_out(esign, db)
@@ -386,6 +332,8 @@ async def admin_cancel_esign(
         detail=f"Admin cancelled e-sign request #{esign.id} for deal #{esign.deal_id}.",
         request=request,
     )
+    if deal:
+        await notify_deal(db, deal, "esign_cancelled", _admin.id)
     await db.commit()
     await db.refresh(esign)
     return await build_esign_out(esign, db)
@@ -479,6 +427,7 @@ async def admin_complete_deal(
     ).scalars().all()
     for other in competing_deals:
         other.status = DealStatus.CANCELLED
+        await notify_deal(db, other, "deal_cancelled", _admin.id)
         active_esigns = (
             await db.execute(
                 select(ESignRequest).where(
@@ -518,6 +467,7 @@ async def admin_complete_deal(
         request=request,
     )
 
+    await notify_deal(db, deal, "deal_completed", _admin.id)
     await db.commit()
     await db.refresh(deal)
 
@@ -664,6 +614,8 @@ async def sign_esign_document(
             request=request,
         )
 
+    event = "deal_signed" if esign.status == ESignStatus.COMPLETED else "esign_signed"
+    await notify_deal(db, deal, event, user.id)
     await db.commit()
     await db.refresh(esign)
     return await build_esign_out(esign, db)
@@ -721,6 +673,7 @@ async def reject_esign_document(
         detail=f"Party #{user.id} rejected e-sign #{esign.id}. Reason: {body.reason}",
         request=request,
     )
+    await notify_deal(db, deal, "esign_rejected", user.id)
     await db.commit()
     await db.refresh(esign)
     return await build_esign_out(esign, db)

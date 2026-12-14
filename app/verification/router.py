@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.models import User
 from app.core.audit_service import record_audit_log
 from app.core.database import get_db
+from app.notifications.service import notify_patent
 from app.patents.models import Patent, PatentStatus
 from app.patents.schemas import PatentOut
 from app.verification.dependencies import require_admin
@@ -68,7 +69,7 @@ async def verification_queue(
                 PatentStatus.LISTED,
             ])
         )
-        .order_by(Patent.created_at.asc())
+        .order_by(Patent.created_at.asc(), Patent.id.asc())
         .limit(limit)
         .offset(offset)
     )
@@ -118,6 +119,7 @@ async def approve_patent(
         detail=f"Admin approved patent #{patent.id} ('{patent.title}') -> VERIFIED.",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
 
@@ -150,6 +152,7 @@ async def reject_patent(
         detail=f"Admin rejected patent #{patent.id}. Reason: {body.reason}",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -184,6 +187,7 @@ async def request_info(
         detail=f"Admin requested additional info for patent #{patent.id}: {body.message}",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -211,6 +215,7 @@ async def mark_sold(
         detail=f"Admin manually marked patent #{patent.id} as SOLD and removed it from search.",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
     return patent
@@ -239,6 +244,7 @@ async def list_patent(
         detail=f"Admin published patent #{patent.id} ('{patent.title}') to marketplace -> LISTED.",
         request=request,
     )
+    await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
     return patent

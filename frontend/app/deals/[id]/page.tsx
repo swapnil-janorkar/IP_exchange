@@ -1,6 +1,7 @@
 "use client"
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react"
+import { useLiveQuery } from "@/lib/use-live-query"
+import { Suspense, useCallback, useRef, useState } from "react"
 import Link from "next/link"
 import { useParams } from "next/navigation"
 import {
@@ -40,12 +41,9 @@ import {
   signESignRequest,
   uploadDealDocument,
   uploadDealNda,
-  type AuditLogEntry,
-  type DealDetail,
   type DealDocType,
   type DealDocument,
   type DocumentRequestItem,
-  type ESignRequestItem,
 } from "@/lib/api"
 
 const DEAL_STEPS = [
@@ -91,15 +89,8 @@ function DealDetailContent() {
   const { id } = useParams<{ id: string }>()
   const { user, isAuthenticated } = useAuth()
 
-  const [deal, setDeal] = useState<DealDetail | null>(null)
-  const [documents, setDocuments] = useState<DealDocument[]>([])
-  const [docRequests, setDocRequests] = useState<DocumentRequestItem[]>([])
-  const [esignRequests, setEsignRequests] = useState<ESignRequestItem[]>([])
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([])
-
-  const [isLoading, setIsLoading] = useState(true)
   const [isWorking, setIsWorking] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [actionError, setError] = useState<string | null>(null)
   const [successNotice, setSuccessNotice] = useState<string | null>(null)
 
   // NDA consent
@@ -128,32 +119,17 @@ function DealDetailContent() {
   const dealId = Number(id)
   const invalidDealId = !Number.isInteger(dealId) || dealId <= 0
 
-  const loadDeal = useCallback(async () => {
-    if (!user || invalidDealId) return
-    try {
-      const [dealData, documentData, reqData, esignData, logsData] = await Promise.all([
-        getDeal(dealId, user.access_token),
-        getDealDocuments(dealId, user.access_token),
-        getDocumentRequests(dealId, user.access_token),
-        getDealESignRequests(dealId, user.access_token),
-        getDealAuditLogs(dealId, user.access_token),
-      ])
-      setDeal(dealData)
-      setDocuments(documentData)
-      setDocRequests(reqData)
-      setEsignRequests(esignData)
-      setAuditLogs(logsData)
-      setError(null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not load this deal.")
-    } finally {
-      setIsLoading(false)
-    }
-  }, [dealId, invalidDealId, user])
-
-  useEffect(() => {
-    void Promise.resolve().then(loadDeal)
-  }, [loadDeal])
+  const token = user?.access_token ?? ""
+  const query = useLiveQuery(useCallback(() => Promise.all([
+    getDeal(dealId, token),
+    getDealDocuments(dealId, token),
+    getDocumentRequests(dealId, token),
+    getDealESignRequests(dealId, token),
+    getDealAuditLogs(dealId, token),
+  ]), [dealId, token]), !!user && !invalidDealId)
+  const [deal, documents = [], docRequests = [], esignRequests = [], auditLogs = []] = query.data ?? []
+  const { loading: isLoading, refresh: loadDeal } = query
+  const error = actionError || query.error
 
   const handleUploadNda = async (file?: File) => {
     if (!file || !user || !deal) return
@@ -200,8 +176,7 @@ function DealDetailContent() {
       anchor.click()
       URL.revokeObjectURL(url)
       // Refresh audit logs so download event appears
-      const logsData = await getDealAuditLogs(deal.id, user.access_token)
-      setAuditLogs(logsData)
+      await loadDeal()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not download the document.")
     }
@@ -405,7 +380,7 @@ function DealDetailContent() {
     <main className="min-h-screen violet-gradient-bg">
       <div className="mx-auto max-w-4xl px-4 py-10 sm:px-6">
         <div className="mb-6 flex items-center justify-between gap-4">
-          <Link href={isAdmin ? "/admin" : "/deals"} className="inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
+          <Link href={isAdmin ? "/admin?tab=deals" : "/deals"} className="inline-flex items-center gap-2 text-sm opacity-60 hover:opacity-100">
             <ArrowLeft className="h-4 w-4" />
             {isAdmin ? "Admin dashboard" : "My deals"}
           </Link>
@@ -940,7 +915,7 @@ function DealDetailContent() {
                     </div>
                     {isAdmin && (
                       <Button asChild size="sm" variant="outline">
-                        <Link href="/admin">Manage in Admin</Link>
+                        <Link href="/admin?tab=deals">Manage in Admin</Link>
                       </Button>
                     )}
                   </div>

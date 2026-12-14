@@ -264,4 +264,6 @@ class AdminDealSummaryOut(DealSummaryOut):
     document_count: int = 0
     pending_doc_requests: int = 0
     esign_status: ESignStatus | None = None
+    awaiting_admin: int = 0
+    awaiting_parties: int = 0
 

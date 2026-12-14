@@ -14,6 +14,7 @@ from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
 from app.core.audit_service import record_audit_log
 from app.core.database import get_db
+from app.notifications.service import notify_deal
 from app.deals.service import get_nda_document, has_completed_nda
 from app.documents.storage import (
     InvalidDocumentError,
@@ -150,6 +151,9 @@ async def upload_document(
             request=request,
         )
 
+        if deal_id is not None:
+            event = "nda_uploaded" if doc_type == DocumentType.NDA else "document_shared"
+            await notify_deal(db, deal, event, user.id)
         await db.commit()
 
         await db.refresh(document)
