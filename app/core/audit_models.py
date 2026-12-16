@@ -35,7 +35,7 @@ class AuditLog(Base):
         index=True,
     )
 
-    # e.g. "user", "patent", "deal", "signature", "service_request"
+    # e.g. "user", "patent", "deal", "signature"
     resource_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
 
     # PK of the resource (null for collection-level events like "list patents")

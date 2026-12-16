@@ -23,7 +23,6 @@ import app.auth.refresh_token_models    # noqa: F401  RefreshToken
 import app.core.audit_models            # noqa: F401  AuditLog
 import app.patents.models               # noqa: F401  Patent
 import app.patents.exchange_models      # noqa: F401  Document, Deal, Signature, Embedding
-import app.ipvexa.models               # noqa: F401  IPRRecord, Service, ServiceRequest, Job, WorkReport
 # -----------------------------------------------------------------------
 from app.notifications.email import run_outbox
 from app.notifications.router import router as notifications_router

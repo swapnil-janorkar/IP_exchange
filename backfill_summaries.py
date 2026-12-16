@@ -13,7 +13,6 @@ import sys
 import app.auth.models  # noqa: F401 — registers User mapper
 import app.auth.refresh_token_models  # noqa: F401
 import app.core.audit_models  # noqa: F401
-import app.ipvexa.models  # noqa: F401
 
 from app.core.database import AsyncSessionLocal
 from app.patents.models import Patent, PatentStatus
