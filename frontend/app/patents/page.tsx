@@ -5,14 +5,15 @@ import Link from "next/link"
 import {
   Plus, Lightbulb, Loader2, AlertCircle, FileText, Calendar,
   Handshake, ChevronDown, ChevronUp, ArrowUpRight, Sparkles,
-  FilePlus2, Trash2, Upload, X, Pencil, Save,
+  FilePlus2, Trash2, Upload, X, Pencil, Save, RotateCcw,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useAuth } from "@/contexts/auth-context"
 import PatentListingForm, { StatusBadge } from "@/components/patents/patent-listing-form"
 import {
-  allPatents, getMyPatents, getMyDeals, getPatentDocuments, uploadDocument, deletePatentDocument,
+  allPatents, getDeletedPatents, getMyPatents, getMyDeals, getPatentDocuments,
+  purgePatent, restorePatent, uploadDocument, deletePatentDocument,
   submitPatent, updatePatent, type Patent,
 } from "@/lib/api"
 
@@ -388,7 +389,30 @@ export default function PatentsPage() {
   const portfolio = useLiveQuery(useCallback(() => allPatents(token, getMyPatents), [token]), isInnovator)
   const { data: patents = [], loading: isLoading, error, refresh: loadPatents } = portfolio
   const pipeline = useLiveQuery(useCallback(() => getMyDeals(token), [token]), isInnovator)
+  const trash = useLiveQuery(useCallback(() => getDeletedPatents(token), [token]), isInnovator)
   const openDeals = pipeline.data?.filter(d => d.status !== "completed" && d.status !== "cancelled")
+  const [trashBusyId, setTrashBusyId] = useState<number | null>(null)
+
+  const handleRestorePatent = async (patentId: number) => {
+    setTrashBusyId(patentId)
+    try {
+      await restorePatent(patentId, token)
+      await Promise.all([loadPatents(), trash.refresh()])
+    } finally {
+      setTrashBusyId(null)
+    }
+  }
+
+  const handlePurgePatent = async (patentId: number) => {
+    if (!window.confirm(`Permanently delete patent #${patentId}? This cannot be undone.`)) return
+    setTrashBusyId(patentId)
+    try {
+      await purgePatent(patentId, token)
+      await trash.refresh()
+    } finally {
+      setTrashBusyId(null)
+    }
+  }
 
   // Not authenticated
   if (!isAuthenticated || !user) {
@@ -556,6 +580,55 @@ export default function PatentsPage() {
               </div>
             ))}
           </div>
+        )}
+
+        {/* Soft-Deleted Trash Recovery */}
+        {!!trash.data?.length && (
+          <section className="glass-card mt-8 rounded-2xl p-5" aria-label="Deleted patents trash">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Trash2 size={16} className="text-amber-300" />
+                <h2 className="font-bold text-sm">Trash &amp; Recovery ({trash.data.length})</h2>
+              </div>
+              <span className="text-xs opacity-50">Soft-deleted listings can be restored anytime</span>
+            </div>
+            <div className="flex flex-col gap-2">
+              {trash.data.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-secondary/40 px-4 py-3 text-sm"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold truncate">#{item.id} · {item.title}</p>
+                    <p className="text-xs opacity-50 capitalize">
+                      {item.status.replaceAll("_", " ")}
+                      {item.deleted_at ? ` · Deleted ${new Date(item.deleted_at).toLocaleDateString()}` : ""}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={trashBusyId === item.id}
+                      onClick={() => void handleRestorePatent(item.id)}
+                    >
+                      <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                      Restore
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={trashBusyId === item.id}
+                      onClick={() => void handlePurgePatent(item.id)}
+                      className="text-red-400 hover:bg-red-500/10"
+                    >
+                      Delete permanently
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
         )}
       </div>
     </div>

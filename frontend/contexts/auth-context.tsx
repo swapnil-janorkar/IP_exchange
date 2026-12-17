@@ -1,6 +1,7 @@
 "use client"
 
-import React, { createContext, useContext, useState, useCallback } from "react"
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from "react"
+import { registerRefreshHandler } from "@/lib/api"
 
 export type UserRole = "innovator" | "organisation" | "admin" | null
 
@@ -18,8 +19,8 @@ export interface AuthUser {
 interface AuthContextValue {
   user: AuthUser | null
   isAuthenticated: boolean
-  signIn: (email: string, password: string) => Promise<AuthUser>  // throws on failure, returns user with DB role
-  signUp: (data: { email: string; password: string; full_name: string; role: "innovator" | "organisation" }) => Promise<void> // throws on failure
+  signIn: (email: string, password: string) => Promise<AuthUser>
+  signUp: (data: { email: string; password: string; full_name: string; role: "innovator" | "organisation" }) => Promise<void>
   signOut: () => void
   setRole: (role: "innovator" | "organisation" | "admin") => void
   isLoading: boolean
@@ -35,6 +36,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const userRef = useRef<AuthUser | null>(null)
+  const inflightRefresh = useRef<Promise<string | null> | null>(null)
+
+  useEffect(() => {
+    userRef.current = user
+  }, [user])
+
+  const refreshAccessToken = useCallback(async (): Promise<string | null> => {
+    const current = userRef.current
+    if (!current?.refresh_token) return null
+    if (inflightRefresh.current) return inflightRefresh.current
+
+    const job = (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: current.refresh_token }),
+        })
+        if (!res.ok) {
+          setUser(null)
+          return null
+        }
+        const tokens = await res.json()
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                access_token: tokens.access_token,
+                refresh_token: tokens.refresh_token,
+              }
+            : null,
+        )
+        return tokens.access_token as string
+      } catch {
+        return null
+      } finally {
+        inflightRefresh.current = null
+      }
+    })()
+
+    inflightRefresh.current = job
+    return job
+  }, [])
+
+  useEffect(() => {
+    registerRefreshHandler(refreshAccessToken)
+    return () => registerRefreshHandler(null)
+  }, [refreshAccessToken])
 
   const clearError = useCallback(() => setError(null), [])
 
@@ -55,7 +105,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       const tokens = await res.json()
 
-      // Fetch current user profile (includes role stored in DB from sign-up)
       const profileRes = await fetch(`${API_BASE}/auth/me`, {
         headers: { Authorization: `Bearer ${tokens.access_token}` },
       })
@@ -70,7 +119,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         refresh_token: tokens.refresh_token,
       }
       setUser(authUser)
-      return authUser  // return so callers can read the role immediately
+      return authUser
     } catch (err) {
       const message = err instanceof Error ? err.message : "Something went wrong."
       setError(message)
@@ -88,6 +137,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   )
 
   const signOut = useCallback(() => {
+    const refreshToken = userRef.current?.refresh_token
+    if (refreshToken) {
+      void fetch(`${API_BASE}/auth/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      }).catch(() => {})
+    }
     setUser(null)
     setError(null)
   }, [])
@@ -117,7 +174,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               : "Registration failed."
         throw new Error(message)
       }
-      // Registration succeeded — now log them in automatically
       const loginRes = await fetch(`${API_BASE}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

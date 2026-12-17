@@ -29,6 +29,8 @@ export interface Patent {
   proof_document_url: string | null
   created_at: string
   updated_at: string
+  deleted_at?: string | null
+  deleted_by?: number | null
 }
 
 export interface ListedPatent {
@@ -75,6 +77,64 @@ export interface DealDocument {
   size_bytes: number
   created_at: string
   download_url: string
+  access_expires_at?: string | null
+  is_expired?: boolean
+  deleted_at?: string | null
+}
+
+export interface DocumentShareLink {
+  token: string
+  share_url: string
+  expires_at: string
+  document_id: number
+}
+
+export interface AuthSessionItem {
+  id: number
+  ip_address: string | null
+  user_agent: string | null
+  expires_at: string
+  created_at: string
+}
+
+export interface AnalyticsOverview {
+  role: string
+  generated_at: string
+  patents: {
+    total_active: number
+    by_status: Record<string, number>
+    with_ai_summary: number
+    soft_deleted: number
+    listed_embedding_models: Record<string, number>
+  }
+  deals: {
+    total: number
+    by_status: Record<string, number>
+    pending_doc_requests: number
+    esign_awaiting_admin: number
+    esign_awaiting_parties: number
+    expired_documents: number
+    expiring_within_24h: number
+  }
+  search: {
+    total_recorded: number
+    by_mode: Record<string, number>
+    top_queries: { query: string; count: number }[]
+  }
+  security_and_activity: {
+    events_24h: number
+    failures_24h: number
+  }
+  suggested_prompts: string[]
+}
+
+export interface AnalyticsAskResponse {
+  prompt: string
+  engine: "openai" | "local_analyst"
+  answer: string
+  highlights: string[]
+  suggested_prompts: string[]
+  metrics: AnalyticsOverview
 }
 
 export interface DealDetail extends DealSummary {
@@ -175,11 +235,18 @@ export interface PatentUpdate {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+type RefreshTokenHandler = () => Promise<string | null>
+let refreshTokenHandler: RefreshTokenHandler | null = null
+
+export function registerRefreshHandler(handler: RefreshTokenHandler | null) {
+  refreshTokenHandler = handler
+}
+
 async function request<T>(
   path: string,
-  options: RequestInit & { token?: string } = {}
+  options: RequestInit & { token?: string; _retried?: boolean } = {}
 ): Promise<T> {
-  const { token, ...fetchOptions } = options
+  const { token, _retried, ...fetchOptions } = options
   const headers: Record<string, string> = {
     ...(fetchOptions.headers as Record<string, string>),
   }
@@ -193,6 +260,13 @@ async function request<T>(
     signal: fetchOptions.signal ?? (!fetchOptions.method ? AbortSignal.timeout(12000) : undefined),
     headers,
   })
+
+  if (res.status === 401 && token && !_retried && refreshTokenHandler) {
+    const newToken = await refreshTokenHandler()
+    if (newToken) {
+      return request<T>(path, { ...options, token: newToken, _retried: true })
+    }
+  }
 
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))
@@ -435,17 +509,22 @@ export const uploadDealDocument = (
   file: File,
   docType: Exclude<DealDocType, "nda">,
   token: string,
+  expiresInHours?: number | null,
 ) => {
   const form = new FormData()
   form.append("file", file)
   form.append("doc_type", docType)
   form.append("deal_id", String(dealId))
+  if (expiresInHours !== undefined && expiresInHours !== null) {
+    form.append("expires_in_hours", String(expiresInHours))
+  }
   return request<{
     id: number
     file_name: string
     doc_type: string
     mime_type: string
     size_bytes: number
+    access_expires_at?: string | null
     created_at: string
   }>("/documents/upload", {
     method: "POST",
@@ -562,16 +641,118 @@ export const adminCompleteDeal = (
 
 export const adminGetAuditLogs = (
   token: string,
-  params?: { resource_type?: string; resource_id?: number; action?: string; limit?: number },
+  params?: {
+    resource_type?: string
+    resource_id?: number
+    action?: string
+    outcome?: string
+    q?: string
+    limit?: number
+  },
 ) => {
   const qs = new URLSearchParams()
   if (params?.resource_type) qs.set("resource_type", params.resource_type)
   if (params?.resource_id) qs.set("resource_id", String(params.resource_id))
   if (params?.action) qs.set("action", params.action)
+  if (params?.outcome) qs.set("outcome", params.outcome)
+  if (params?.q) qs.set("q", params.q)
   if (params?.limit) qs.set("limit", String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ""
   return request<AuditLogEntry[]>(`/admin/audit-logs${suffix}`, { token })
 }
+
+export const adminExportAuditLogs = async (
+  token: string,
+  params?: { resource_type?: string; outcome?: string; q?: string },
+): Promise<Blob> => {
+  const qs = new URLSearchParams()
+  if (params?.resource_type) qs.set("resource_type", params.resource_type)
+  if (params?.outcome) qs.set("outcome", params.outcome)
+  if (params?.q) qs.set("q", params.q)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ""
+  const res = await fetch(`${API_BASE}/admin/audit-logs/export${suffix}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (!res.ok) throw new Error("Failed to export audit logs.")
+  return res.blob()
+}
+
+// ─── Soft-Delete Recovery, Document Access Expiry & Timed Share Links ────────
+
+export const getDeletedPatents = (token: string) =>
+  request<Patent[]>("/patents/trash", { token })
+
+export const restorePatent = (id: number, token: string) =>
+  request<Patent>(`/patents/${id}/restore`, { method: "POST", token })
+
+export const purgePatent = (id: number, token: string) =>
+  request<void>(`/patents/${id}?permanent=true`, { method: "DELETE", token })
+
+export const getDeletedDealDocuments = (dealId: number, token: string) =>
+  request<DealDocument[]>(`/deals/${dealId}/documents/trash`, { token })
+
+export const softDeleteDealDocument = (dealId: number, docId: number, token: string) =>
+  request<void>(`/deals/${dealId}/documents/${docId}`, { method: "DELETE", token })
+
+export const restoreDealDocument = (dealId: number, docId: number, token: string) =>
+  request<DealDocument>(`/deals/${dealId}/documents/${docId}/restore`, { method: "POST", token })
+
+export const updateDealDocumentAccess = (
+  dealId: number,
+  docId: number,
+  expiresInHours: number | null,
+  token: string,
+) =>
+  request<DealDocument>(`/deals/${dealId}/documents/${docId}/access`, {
+    method: "PATCH",
+    body: JSON.stringify({ expires_in_hours: expiresInHours }),
+    token,
+  })
+
+export const createDocumentShareLink = (
+  dealId: number,
+  docId: number,
+  expiresInMinutes: number,
+  token: string,
+) =>
+  request<DocumentShareLink>(
+    `/deals/${dealId}/documents/${docId}/share-link?expires_in_minutes=${expiresInMinutes}`,
+    { method: "POST", token },
+  )
+
+// ─── Activity Logs, Sessions & Analytics Prompts ─────────────────────────────
+
+export const getMyActivity = (
+  token: string,
+  params?: { resource_type?: string; outcome?: string; q?: string; limit?: number },
+) => {
+  const qs = new URLSearchParams()
+  if (params?.resource_type) qs.set("resource_type", params.resource_type)
+  if (params?.outcome) qs.set("outcome", params.outcome)
+  if (params?.q) qs.set("q", params.q)
+  if (params?.limit) qs.set("limit", String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ""
+  return request<AuditLogEntry[]>(`/activity/mine${suffix}`, { token })
+}
+
+export const getMySessions = (token: string) =>
+  request<AuthSessionItem[]>("/auth/sessions", { token })
+
+export const logoutAllSessions = (token: string) =>
+  request<{ revoked_sessions: number }>("/auth/logout-all", { method: "POST", token })
+
+export const getAnalyticsOverview = (token: string) =>
+  request<AnalyticsOverview>("/analytics/overview", { token })
+
+export const askAnalyticsPrompt = (prompt: string, token: string) =>
+  request<AnalyticsAskResponse>("/analytics/ask", {
+    method: "POST",
+    body: JSON.stringify({ prompt }),
+    token,
+  })
+
+export const resolveShareUrl = (sharePath: string) =>
+  sharePath.startsWith("http") ? sharePath : `${API_BASE}${sharePath}`
 
 export async function allPatents(token: string, load: typeof getMyPatents) {
   const results: Patent[] = []

@@ -84,6 +84,7 @@ export default function DashboardBar() {
           <span className="hidden font-medium text-slate-300 capitalize sm:inline">{user.role} dashboard</span>
         </Link>
         {user.role !== "admin" && <Link className="ipx-control" href="/deals">My deals</Link>}
+        <Link className="ipx-control" href="/analytics">Insights &amp; activity</Link>
         <Inbox key={user.id} token={user.access_token} />
         <button className="ipx-control" aria-label="Sign out" onClick={() => { signOut(); router.replace("/") }}>
           <LogOut size={17} /><span className="hidden sm:inline">Sign out</span>

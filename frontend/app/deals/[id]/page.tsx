@@ -14,11 +14,14 @@ import {
   FilePlus2,
   FileText,
   History,
+  Link2,
   Loader2,
   PenTool,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldCheck,
+  Trash2,
   Upload,
   XCircle,
 } from "lucide-react"
@@ -29,16 +32,22 @@ import { useAuth } from "@/contexts/auth-context"
 import {
   cancelDeal,
   createDocumentRequest,
+  createDocumentShareLink,
   downloadDealDocument,
   getDeal,
   getDealAuditLogs,
   getDealDocuments,
   getDealESignRequests,
+  getDeletedDealDocuments,
   getDocumentRequests,
   rejectESignRequest,
+  resolveShareUrl,
   respondToDocumentRequest,
+  restoreDealDocument,
   signDealNda,
   signESignRequest,
+  softDeleteDealDocument,
+  updateDealDocumentAccess,
   uploadDealDocument,
   uploadDealNda,
   type DealDocType,
@@ -99,6 +108,8 @@ function DealDetailContent() {
 
   // Share document after NDA
   const [shareDocType, setShareDocType] = useState<Exclude<DealDocType, "nda">>("assignment")
+  const [shareExpiryHours, setShareExpiryHours] = useState<string>("")
+  const [shareLinkInfo, setShareLinkInfo] = useState<{ url: string; expiresAt: string } | null>(null)
   const shareFileInput = useRef<HTMLInputElement>(null)
 
   // Buyer request document form
@@ -130,6 +141,11 @@ function DealDetailContent() {
   const [deal, documents = [], docRequests = [], esignRequests = [], auditLogs = []] = query.data ?? []
   const { loading: isLoading, refresh: loadDeal } = query
   const error = actionError || query.error
+
+  const docTrash = useLiveQuery(
+    useCallback(() => getDeletedDealDocuments(dealId, token), [dealId, token]),
+    Boolean(user && !invalidDealId && deal && (user.role === "admin" || user.id === deal.seller_id)),
+  )
 
   const handleUploadNda = async (file?: File) => {
     if (!file || !user || !deal) return
@@ -188,11 +204,75 @@ function DealDetailContent() {
     setError(null)
     setSuccessNotice(null)
     try {
-      await uploadDealDocument(deal.id, file, shareDocType, user.access_token)
+      const hours = shareExpiryHours ? Number(shareExpiryHours) : null
+      await uploadDealDocument(deal.id, file, shareDocType, user.access_token, hours)
       setSuccessNotice(`Shared "${file.name}" (${shareDocType.replaceAll("_", " ")}).`)
       await loadDeal()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not upload deal document.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleSetDocExpiry = async (docId: number, hours: number | null) => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    try {
+      await updateDealDocumentAccess(deal.id, docId, hours, user.access_token)
+      setSuccessNotice(hours ? `Document access set to expire in ${hours}h.` : "Document access expiry removed.")
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not update expiry.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleCreateShareLink = async (docId: number) => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    try {
+      const res = await createDocumentShareLink(deal.id, docId, 15, user.access_token)
+      const fullUrl = resolveShareUrl(res.share_url)
+      setShareLinkInfo({ url: fullUrl, expiresAt: res.expires_at })
+      await navigator.clipboard?.writeText(fullUrl).catch(() => {})
+      setSuccessNotice("15-minute signed share link generated (and copied if clipboard is available).")
+      await loadDeal()
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not create share link.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleSoftDeleteDoc = async (docId: number) => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    try {
+      await softDeleteDealDocument(deal.id, docId, user.access_token)
+      setSuccessNotice("Document moved to trash (recoverable).")
+      await Promise.all([loadDeal(), docTrash.refresh()])
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not move document to trash.")
+    } finally {
+      setIsWorking(false)
+    }
+  }
+
+  const handleRestoreDoc = async (docId: number) => {
+    if (!user || !deal) return
+    setIsWorking(true)
+    setError(null)
+    try {
+      await restoreDealDocument(deal.id, docId, user.access_token)
+      setSuccessNotice("Document restored from trash.")
+      await Promise.all([loadDeal(), docTrash.refresh()])
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not restore document.")
     } finally {
       setIsWorking(false)
     }
@@ -618,23 +698,93 @@ function DealDetailContent() {
 
                   <div className="mt-5 flex flex-col gap-2">
                     {documents.map((document) => (
-                      <div key={document.id} className="flex items-center justify-between gap-3 rounded-xl bg-secondary/50 p-4">
+                      <div key={document.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-secondary/50 p-4">
                         <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold">{document.file_name}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="truncate text-sm font-semibold">{document.file_name}</p>
+                            {document.is_expired ? (
+                              <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-300">
+                                Access expired
+                              </span>
+                            ) : document.access_expires_at ? (
+                              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                                Expires {new Date(document.access_expires_at).toLocaleString()}
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="mt-1 text-xs capitalize opacity-50">
                             {document.doc_type.replaceAll("_", " ")} · {formatBytes(document.size_bytes)} · ID #{document.id}
                           </p>
                         </div>
-                        <Button variant="outline" size="sm" onClick={() => handleDownload(document)}>
-                          <Download className="mr-2 h-4 w-4" />
-                          Download
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={Boolean(document.is_expired)}
+                            onClick={() => handleDownload(document)}
+                          >
+                            <Download className="mr-1.5 h-3.5 w-3.5" />
+                            {document.is_expired ? "Expired" : "Download"}
+                          </Button>
+                          {!document.is_expired && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={isWorking}
+                              onClick={() => void handleCreateShareLink(document.id)}
+                              title="Issue 15-minute signed download URL"
+                            >
+                              <Link2 className="mr-1.5 h-3.5 w-3.5" />
+                              15m Link
+                            </Button>
+                          )}
+                          {(isSeller || isAdmin) && document.doc_type !== "nda" && isDealOpen && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={isWorking}
+                                onClick={() =>
+                                  void handleSetDocExpiry(
+                                    document.id,
+                                    document.access_expires_at ? null : 72,
+                                  )
+                                }
+                              >
+                                {document.access_expires_at ? "Remove expiry" : "Set 72h expiry"}
+                              </Button>
+                              {document.doc_type !== "patent_proof" && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={isWorking}
+                                  onClick={() => void handleSoftDeleteDoc(document.id)}
+                                  className="text-red-400 hover:bg-red-500/10"
+                                  title="Move document to trash"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
                     ))}
                     {documents.length === 0 && (
                       <p className="py-4 text-sm opacity-50">No patent or deal documents shared yet.</p>
                     )}
                   </div>
+
+                  {shareLinkInfo && (
+                    <div className="mt-3 rounded-xl bg-primary/10 border border-primary/25 p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span className="truncate max-w-xl font-mono">
+                        Timed link (expires {new Date(shareLinkInfo.expiresAt).toLocaleTimeString()}): {shareLinkInfo.url}
+                      </span>
+                      <a href={shareLinkInfo.url} target="_blank" rel="noopener noreferrer" className="text-primary underline font-semibold">
+                        Open
+                      </a>
+                    </div>
+                  )}
 
                   {isDealOpen && (
                     <div className="mt-6 rounded-xl border border-dashed border-primary/35 p-4">
@@ -657,6 +807,17 @@ function DealDetailContent() {
                             </option>
                           ))}
                         </select>
+                        <select
+                          aria-label="Document access expiry"
+                          value={shareExpiryHours}
+                          onChange={(e) => setShareExpiryHours(e.target.value)}
+                          className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium outline-none border border-white/10"
+                        >
+                          <option value="">No expiry</option>
+                          <option value="24">Expires in 24h</option>
+                          <option value="72">Expires in 72h</option>
+                          <option value="168">Expires in 7 days</option>
+                        </select>
                         <input
                           ref={shareFileInput}
                           type="file"
@@ -676,6 +837,30 @@ function DealDetailContent() {
                           {isWorking ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
                           Upload & Share
                         </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {(isSeller || isAdmin) && !!docTrash.data?.length && (
+                    <div className="mt-5 rounded-xl bg-secondary/35 border border-white/10 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider opacity-60 mb-2">
+                        Deleted Deal Documents ({docTrash.data.length})
+                      </p>
+                      <div className="flex flex-col gap-2">
+                        {docTrash.data.map((trashed) => (
+                          <div key={trashed.id} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="truncate opacity-80">#{trashed.id} {trashed.file_name}</span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={isWorking}
+                              onClick={() => void handleRestoreDoc(trashed.id)}
+                            >
+                              <RotateCcw className="mr-1.5 h-3 w-3" />
+                              Restore
+                            </Button>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}

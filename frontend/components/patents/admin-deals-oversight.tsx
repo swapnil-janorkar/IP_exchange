@@ -488,10 +488,36 @@ export function AdminDealsOversight({ token }: { token: string }) {
 
 export function AdminPlatformAuditTrail({ token }: { token: string }) {
   const [resourceType, setResourceType] = useState("")
+  const [outcome, setOutcome] = useState("")
+  const [queryText, setQueryText] = useState("")
+  const [exporting, setExporting] = useState(false)
   const audit = useLiveQuery(useCallback(() => adminGetAuditLogs(token, {
-    resource_type: resourceType || undefined, limit: 150,
-  }), [resourceType, token]))
+    resource_type: resourceType || undefined,
+    outcome: outcome || undefined,
+    q: queryText.trim() || undefined,
+    limit: 150,
+  }), [outcome, queryText, resourceType, token]))
   const { data: logs = [], loading, error } = audit
+
+  const handleExportCsv = async () => {
+    setExporting(true)
+    try {
+      const { adminExportAuditLogs } = await import("@/lib/api")
+      const blob = await adminExportAuditLogs(token, {
+        resource_type: resourceType || undefined,
+        outcome: outcome || undefined,
+        q: queryText.trim() || undefined,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = "ipx_audit_logs.csv"
+      a.click()
+      URL.revokeObjectURL(url)
+    } finally {
+      setExporting(false)
+    }
+  }
 
   return (
     <div className="w-full max-w-4xl mx-auto px-4 py-8">
@@ -502,7 +528,7 @@ export function AdminPlatformAuditTrail({ token }: { token: string }) {
           </div>
           <div>
             <h2 className="text-xl font-black tracking-tight">Platform Audit Trail</h2>
-            <p className="text-sm opacity-50">Immutable event log across auth, patents, deals, documents, and e-sign</p>
+            <p className="text-sm opacity-50">Immutable event log across auth, patents, deals, documents, analytics, and security</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -514,12 +540,34 @@ export function AdminPlatformAuditTrail({ token }: { token: string }) {
           >
             <option value="">All Resource Types</option>
             <option value="user">Auth / User</option>
+            <option value="security">Security / Rate Limit</option>
             <option value="patent">Patent</option>
             <option value="deal">Deal</option>
             <option value="document">Document</option>
             <option value="document_request">Document Request</option>
             <option value="esign_request">E-Sign Request</option>
+            <option value="analytics">Analytics</option>
           </select>
+          <select
+            aria-label="Filter outcome"
+            value={outcome}
+            onChange={(e) => setOutcome(e.target.value)}
+            className="rounded-lg bg-secondary px-3 py-1.5 text-xs font-semibold outline-none border border-white/10"
+          >
+            <option value="">All Outcomes</option>
+            <option value="success">Success</option>
+            <option value="failure">Failure / Blocked</option>
+          </select>
+          <input
+            type="search"
+            value={queryText}
+            onChange={(e) => setQueryText(e.target.value)}
+            placeholder="Search detail…"
+            className="rounded-lg bg-background/60 px-3 py-1.5 text-xs outline-none border border-white/10"
+          />
+          <Button variant="outline" size="sm" onClick={() => void handleExportCsv()} disabled={exporting}>
+            Export CSV
+          </Button>
           <RefreshStatus query={audit} />
         </div>
       </div>
