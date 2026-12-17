@@ -49,7 +49,6 @@ from app.patents.exchange_models import (  # noqa: F401
     ESignRequest,
     Signature,
 )
-from app.ipvexa.models import IPRRecord, Job, Service, ServiceRequest, WorkReport  # noqa: F401
 
 
 # ---------------------------------------------------------------------------

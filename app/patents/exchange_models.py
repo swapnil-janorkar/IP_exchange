@@ -82,7 +82,7 @@ class ESignStatus(str, enum.Enum):
 class Document(Base):
     """
     A legal or supporting document.
-    Can be attached to a Patent, a Deal, or a WorkReport (via FK).
+    Can be attached to a Patent or a Deal.
     At most one of patent_id / deal_id should be set (soft constraint).
     """
 
