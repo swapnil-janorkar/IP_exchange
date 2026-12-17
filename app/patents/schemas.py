@@ -75,6 +75,8 @@ class PatentOut(BaseModel):
     proof_document_url: str | None
     created_at: datetime
     updated_at: datetime
+    deleted_at: datetime | None = None
+    deleted_by: int | None = None
 
 
 class PatentPublicOut(BaseModel):

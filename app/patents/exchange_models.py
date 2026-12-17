@@ -127,6 +127,15 @@ class Document(Base):
     # File size in bytes; max 50 MB enforced in Pydantic schema
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
 
+    # Optional document-level access expiry & soft-delete recovery
+    access_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    deleted_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

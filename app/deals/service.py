@@ -22,7 +22,10 @@ async def dashboard_deals(db: AsyncSession, deals: list[Deal], *, admin: bool = 
     patents = {p.id: p for p in await db.execute(
         select(Patent.id, Patent.title, Patent.status).where(Patent.id.in_({d.patent_id for d in deals}))
     )}
-    docs = select(Document.deal_id, Document.id, Document.doc_type).where(Document.deal_id.in_(ids))
+    docs = select(Document.deal_id, Document.id, Document.doc_type).where(
+        Document.deal_id.in_(ids),
+        Document.deleted_at.is_(None),
+    )
     if not admin:
         docs = docs.where(Document.doc_type == DocumentType.NDA)
     nda_ids, counts = {}, Counter()
@@ -80,6 +83,7 @@ async def get_nda_document(db: AsyncSession, deal_id: int) -> Document | None:
         .where(
             Document.deal_id == deal_id,
             Document.doc_type == DocumentType.NDA,
+            Document.deleted_at.is_(None),
         )
         .order_by(Document.created_at.desc())
         .limit(1)

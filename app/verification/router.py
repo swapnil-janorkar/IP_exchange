@@ -24,6 +24,7 @@ from app.core.database import get_db
 from app.notifications.service import notify_patent
 from app.patents.models import Patent, PatentStatus
 from app.patents.schemas import PatentOut
+from app.search.vector_index import vector_index
 from app.verification.dependencies import require_admin
 from app.verification.schemas import RejectRequest, RequestInfoRequest
 
@@ -34,7 +35,7 @@ router = APIRouter()
 
 async def _get_patent_or_404(patent_id: int, db: AsyncSession) -> Patent:
     patent = await db.get(Patent, patent_id)
-    if patent is None:
+    if patent is None or patent.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Patent not found")
     return patent
 
@@ -62,6 +63,7 @@ async def verification_queue(
     result = await db.execute(
         select(Patent)
         .where(
+            Patent.deleted_at.is_(None),
             Patent.status.in_([
                 PatentStatus.PENDING_VERIFICATION,
                 PatentStatus.ADDITIONAL_INFO_REQUESTED,
@@ -218,6 +220,7 @@ async def mark_sold(
     await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
+    vector_index.remove_patent(patent.id)
     return patent
 
 
@@ -247,6 +250,7 @@ async def list_patent(
     await notify_patent(db, patent)
     await db.commit()
     await db.refresh(patent)
+    vector_index.invalidate()
     return patent
 
 

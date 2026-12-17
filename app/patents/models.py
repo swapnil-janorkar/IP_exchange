@@ -69,6 +69,10 @@ class Patent(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    deleted_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Relationship back to User (Auth track). viewonly=True — write ownership
     # via owner_id only; use .owner for reads/joins.

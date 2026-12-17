@@ -28,6 +28,8 @@ import app.ipvexa.models               # noqa: F401  IPRRecord, Service, Service
 from app.notifications.email import run_outbox
 from app.notifications.router import router as notifications_router
 from app.core.audit_router import router as audit_router
+from app.core.schema_sync import ensure_schema_upgrades
+from app.analytics.router import router as analytics_router
 from app.documents.router import router as documents_router
 from app.deals.router import router as deals_router
 from app.deals.esign_router import admin_router as esign_admin_router, party_router as esign_party_router
@@ -41,6 +43,7 @@ async def lifespan(app: FastAPI):
     """
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await ensure_schema_upgrades(conn)
     worker = asyncio.create_task(run_outbox()) if settings.smtp_host else None
     try:
         yield
@@ -95,3 +98,4 @@ app.include_router(esign_admin_router)
 app.include_router(esign_party_router)
 app.include_router(audit_router)
 app.include_router(notifications_router)
+app.include_router(analytics_router)

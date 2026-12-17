@@ -11,7 +11,9 @@ POST /auth/change-password  — change password (revokes all sessions)
 GET  /auth/me               — current user profile
 """
 
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.dependencies import get_current_user
 from app.auth.models import User
@@ -25,13 +27,16 @@ from app.auth.schemas import (
 )
 from app.auth.service import (
     change_password,
+    list_active_sessions,
     login_user,
     logout_user,
     refresh_access_token,
     register_user,
+    revoke_all_sessions,
 )
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 
 router = APIRouter(
     prefix="/auth",
@@ -43,6 +48,7 @@ router = APIRouter(
     "/register",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("auth_register", lambda: settings.rate_limit_auth_per_minute, 60))],
 )
 async def register(
     data: RegisterRequest,
@@ -71,6 +77,7 @@ async def register(
 @router.post(
     "/login",
     response_model=TokenResponse,
+    dependencies=[Depends(rate_limit("auth_login", lambda: settings.rate_limit_auth_per_minute, 60))],
 )
 async def login(
     data: LoginRequest,
@@ -99,13 +106,22 @@ async def login(
 @router.post(
     "/refresh",
     response_model=TokenResponse,
+    dependencies=[Depends(rate_limit("auth_refresh", lambda: settings.rate_limit_auth_per_minute * 2, 60))],
 )
 async def refresh(
     body: RefreshRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        access_token, new_refresh = await refresh_access_token(db, body.refresh_token)
+        ip = request.client.host if request.client else None
+        ua = request.headers.get("user-agent")
+        access_token, new_refresh = await refresh_access_token(
+            db,
+            body.refresh_token,
+            ip_address=ip,
+            user_agent=ua,
+        )
         return TokenResponse(
             access_token=access_token,
             refresh_token=new_refresh,
@@ -155,3 +171,37 @@ async def get_me(
     current_user: User = Depends(get_current_user),
 ):
     return current_user
+
+
+class SessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    ip_address: str | None
+    user_agent: str | None
+    expires_at: datetime
+    created_at: datetime
+
+
+@router.get("/sessions", response_model=list[SessionOut])
+async def get_my_sessions(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List active, unrevoked refresh token sessions for the current user."""
+    return await list_active_sessions(db, current_user.id)
+
+
+@router.post("/logout-all")
+async def logout_all_sessions(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revoke all active sessions for the current user."""
+    revoked = await revoke_all_sessions(
+        db,
+        current_user.id,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return {"revoked_sessions": revoked}

@@ -1,16 +1,19 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
+from app.auth.security import create_doc_access_token
 from app.core.audit_router import AuditLogOut, get_deal_audit_logs
 from app.core.audit_service import record_audit_log
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.rate_limit import rate_limit
 from app.notifications.service import notify_deal
 from app.deals.esign_router import build_esign_out
 from app.deals.service import (
@@ -40,6 +43,8 @@ from app.patents.exchange_schemas import (
     DocRequestCreate,
     DocRequestOut,
     DocRequestRespond,
+    DocumentAccessUpdate,
+    DocumentShareLinkOut,
     ESignRequestOut,
 )
 from app.patents.models import Patent, PatentStatus
@@ -85,6 +90,15 @@ async def _deal_summary(deal: Deal, db: AsyncSession) -> dict:
     }
 
 
+def _is_document_expired(document: Document) -> bool:
+    if document.access_expires_at is None:
+        return False
+    exp = document.access_expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    return exp <= datetime.now(timezone.utc)
+
+
 def _document_metadata(document: Document, deal_id: int) -> dict:
     return {
         "id": document.id,
@@ -94,6 +108,9 @@ def _document_metadata(document: Document, deal_id: int) -> dict:
         "size_bytes": document.size_bytes,
         "created_at": document.created_at,
         "download_url": f"/deals/{deal_id}/documents/{document.id}/download",
+        "access_expires_at": document.access_expires_at,
+        "is_expired": _is_document_expired(document),
+        "deleted_at": document.deleted_at,
     }
 
 
@@ -142,7 +159,7 @@ async def express_interest(
         )
 
     patent = await db.get(Patent, body.patent_id)
-    if patent is None or patent.status != PatentStatus.LISTED:
+    if patent is None or patent.deleted_at is not None or patent.status != PatentStatus.LISTED:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Listed patent not found.")
     if patent.owner_id == user.id:
         raise HTTPException(
@@ -325,10 +342,12 @@ async def list_deal_documents(
 
     if await has_completed_nda(db, deal) and deal.status != DealStatus.CANCELLED:
         query = select(Document).where(
-            or_(Document.deal_id == deal.id, Document.patent_id == deal.patent_id)
+            Document.deleted_at.is_(None),
+            or_(Document.deal_id == deal.id, Document.patent_id == deal.patent_id),
         )
     elif nda is not None:
         query = select(Document).where(
+            Document.deleted_at.is_(None),
             Document.deal_id == deal.id,
             Document.doc_type == DocumentType.NDA,
         )
@@ -339,7 +358,28 @@ async def list_deal_documents(
     return [_document_metadata(doc, deal.id) for doc in result.scalars().all()]
 
 
-@router.get("/{deal_id}/documents/{document_id}/download")
+@router.get("/{deal_id}/documents/trash", response_model=list[DealDocumentOut])
+async def list_deleted_deal_documents(
+    deal_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """List soft-deleted deal documents (seller, uploader, or admin)."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    if user.id != deal.seller_id and user.role != UserRole.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the seller or admin can view deal document trash.")
+    result = await db.execute(
+        select(Document)
+        .where(Document.deal_id == deal.id, Document.deleted_at.is_not(None))
+        .order_by(Document.deleted_at.desc())
+    )
+    return [_document_metadata(doc, deal.id) for doc in result.scalars().all()]
+
+
+@router.get(
+    "/{deal_id}/documents/{document_id}/download",
+    dependencies=[Depends(rate_limit("deal_doc_download", 40, 60))],
+)
 async def download_deal_document(
     deal_id: int,
     document_id: int,
@@ -349,7 +389,7 @@ async def download_deal_document(
 ) -> FileResponse:
     deal = await _get_authorized_deal(deal_id, user, db)
     document = await db.get(Document, document_id)
-    if document is None:
+    if document is None or document.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.")
 
     is_deal_nda = (
@@ -367,6 +407,23 @@ async def download_deal_document(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "Both parties must sign the NDA before documents are shared.",
+        )
+
+    if _is_document_expired(document):
+        record_audit_log(
+            db,
+            actor_id=user.id,
+            resource_type="document",
+            resource_id=document.id,
+            action="download",
+            outcome="failure",
+            detail=f"Blocked download of expired document '{document.file_name}' via deal #{deal.id}.",
+            request=request,
+        )
+        await db.commit()
+        raise HTTPException(
+            status.HTTP_410_GONE,
+            "Document access has expired. Ask the owner or admin to extend access.",
         )
 
     path = resolve_document_path(document.storage_url)
@@ -389,6 +446,173 @@ async def download_deal_document(
         media_type=document.mime_type,
         filename=document.file_name,
     )
+
+
+@router.patch("/{deal_id}/documents/{document_id}/access", response_model=DealDocumentOut)
+async def update_deal_document_access(
+    deal_id: int,
+    document_id: int,
+    body: DocumentAccessUpdate,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Set, extend, or clear access expiry on a shared deal document (owner/seller/admin)."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    document = await db.get(Document, document_id)
+    if (
+        document is None
+        or document.deleted_at is not None
+        or (document.deal_id != deal.id and document.patent_id != deal.patent_id)
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.")
+    if document.doc_type == DocumentType.NDA:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "NDA access cannot be expired.")
+    if user.role != UserRole.ADMIN and user.id not in {deal.seller_id, document.owner_id}:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the document owner, seller, or admin can set expiry.")
+
+    document.access_expires_at = (
+        datetime.now(timezone.utc) + timedelta(hours=body.expires_in_hours)
+        if body.expires_in_hours is not None
+        else None
+    )
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=document.id,
+        action="update_access_expiry",
+        detail=(
+            f"Updated access expiry on '{document.file_name}' to {document.access_expires_at.isoformat()}."
+            if document.access_expires_at
+            else f"Removed access expiry restriction on '{document.file_name}'."
+        ),
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(document)
+    return _document_metadata(document, deal.id)
+
+
+@router.post("/{deal_id}/documents/{document_id}/share-link", response_model=DocumentShareLinkOut)
+async def create_document_share_link(
+    deal_id: int,
+    document_id: int,
+    request: Request,
+    expires_in_minutes: int = Query(default=15, ge=1, le=1440),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Issue a short-lived signed download link scoped to a single NDA-unlocked document."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    document = await db.get(Document, document_id)
+    if (
+        document is None
+        or document.deleted_at is not None
+        or (document.deal_id != deal.id and document.patent_id != deal.patent_id)
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Document not found.")
+
+    is_deal_nda = document.deal_id == deal.id and document.doc_type == DocumentType.NDA
+    if not is_deal_nda and (
+        deal.status == DealStatus.CANCELLED or not await has_completed_nda(db, deal)
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Both parties must sign the NDA before creating share links.",
+        )
+    if _is_document_expired(document):
+        raise HTTPException(status.HTTP_410_GONE, "Document access has already expired.")
+
+    capped_minutes = min(expires_in_minutes, settings.max_share_link_minutes)
+    token, expires_at = create_doc_access_token(
+        document_id=document.id,
+        deal_id=deal.id,
+        user_id=user.id,
+        expires_minutes=capped_minutes,
+    )
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=document.id,
+        action="issue_share_link",
+        detail=f"Issued {capped_minutes}m timed share link for '{document.file_name}' on deal #{deal.id}.",
+        request=request,
+    )
+    await db.commit()
+    return {
+        "token": token,
+        "share_url": f"/documents/shared/{token}",
+        "expires_at": expires_at,
+        "document_id": document.id,
+    }
+
+
+@router.delete("/{deal_id}/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def soft_delete_deal_document(
+    deal_id: int,
+    document_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Soft-delete a non-NDA document attached directly to an open deal."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    if deal.status in {DealStatus.COMPLETED, DealStatus.CANCELLED}:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Cannot delete documents on a {deal.status.value} deal.")
+    document = await db.get(Document, document_id)
+    if document is None or document.deleted_at is not None or document.deal_id != deal.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Deal document not found.")
+    if document.doc_type == DocumentType.NDA:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Cannot delete the deal NDA.")
+    if user.role != UserRole.ADMIN and user.id not in {deal.seller_id, document.owner_id}:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the document owner, seller, or admin can delete this document.")
+
+    document.deleted_at = datetime.now(timezone.utc)
+    document.deleted_by = user.id
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=document.id,
+        action="soft_delete",
+        detail=f"Moved deal document '{document.file_name}' on deal #{deal.id} to trash.",
+        request=request,
+    )
+    await db.commit()
+
+
+@router.post("/{deal_id}/documents/{document_id}/restore", response_model=DealDocumentOut)
+async def restore_deal_document(
+    deal_id: int,
+    document_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Restore a soft-deleted deal document."""
+    deal = await _get_authorized_deal(deal_id, user, db)
+    document = await db.get(Document, document_id)
+    if document is None or document.deal_id != deal.id or document.deleted_at is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Deleted deal document not found.")
+    if user.role != UserRole.ADMIN and user.id not in {deal.seller_id, document.owner_id}:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied.")
+
+    document.deleted_at = None
+    document.deleted_by = None
+    record_audit_log(
+        db,
+        actor_id=user.id,
+        resource_type="document",
+        resource_id=document.id,
+        action="restore",
+        detail=f"Restored deal document '{document.file_name}' on deal #{deal.id}.",
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(document)
+    return _document_metadata(document, deal.id)
 
 
 # ===========================================================================
@@ -533,7 +757,7 @@ async def respond_to_document_request(
                 "fulfilled_document_id is required when approving.",
             )
         fulfil_doc = await db.get(Document, body.fulfilled_document_id)
-        if fulfil_doc is None or (
+        if fulfil_doc is None or fulfil_doc.deleted_at is not None or (
             fulfil_doc.deal_id != deal.id and fulfil_doc.patent_id != deal.patent_id
         ):
             raise HTTPException(

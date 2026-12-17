@@ -25,6 +25,13 @@ async def get_current_user(
             algorithms=[settings.jwt_algorithm],
         )
 
+        token_type = payload.get("type")
+        if token_type is not None and token_type != "access":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token type",
+            )
+
         user_id = payload.get("sub")
 
         if user_id is None:

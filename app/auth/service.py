@@ -176,10 +176,16 @@ async def login_user(
 async def refresh_access_token(
     db: AsyncSession,
     raw_refresh_token: str,
+    *,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
 ) -> tuple[str, str]:
     """
     Validates the refresh token, rotates it (old one revoked, new one issued),
     and returns (new_access_token, new_refresh_token).
+
+    If an already-revoked refresh token is replayed (theft/reuse indicator),
+    all active refresh tokens for that user are immediately revoked and logged.
     """
     token_hash = _hash_token(raw_refresh_token)
     result = await db.execute(
@@ -187,10 +193,38 @@ async def refresh_access_token(
     )
     rt = result.scalar_one_or_none()
 
-    if rt is None or rt.is_revoked:
+    if rt is None:
         raise ValueError("Invalid or revoked refresh token")
 
-    if rt.expires_at < datetime.now(timezone.utc):
+    if rt.is_revoked:
+        # Refresh token reuse detected -> revoke entire token family for this user.
+        active_tokens = await db.execute(
+            select(RefreshToken).where(
+                RefreshToken.user_id == rt.user_id,
+                RefreshToken.is_revoked == False,  # noqa: E712
+            )
+        )
+        for token_row in active_tokens.scalars().all():
+            token_row.is_revoked = True
+        db.add(
+            AuditLog(
+                actor_id=rt.user_id,
+                resource_type="user",
+                resource_id=rt.user_id,
+                action="refresh_reuse_detected",
+                outcome="failure",
+                detail="Revoked refresh token replayed; invalidated all active user sessions.",
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        )
+        await db.commit()
+        raise ValueError("Invalid or revoked refresh token")
+
+    expires_at = rt.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at < datetime.now(timezone.utc):
         raise ValueError("Refresh token has expired")
 
     # Load user before changing token state
@@ -215,8 +249,8 @@ async def refresh_access_token(
         user_id=user.id,
         token_hash=_hash_token(new_raw_refresh),
         expires_at=new_expires,
-        ip_address=rt.ip_address,
-        user_agent=rt.user_agent,
+        ip_address=ip_address or rt.ip_address,
+        user_agent=user_agent or rt.user_agent,
     )
     db.add(new_rt)
 
@@ -226,8 +260,8 @@ async def refresh_access_token(
         resource_type="user",
         resource_id=user.id,
         action="refresh_token",
-        ip_address=rt.ip_address,
-        user_agent=rt.user_agent,
+        ip_address=ip_address or rt.ip_address,
+        user_agent=user_agent or rt.user_agent,
         detail="Refresh token rotated successfully",
     )
 
@@ -299,3 +333,47 @@ async def logout_user(db: AsyncSession, raw_refresh_token: str) -> None:
         )
 
         await db.commit()
+
+
+async def list_active_sessions(db: AsyncSession, user_id: int) -> list[RefreshToken]:
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(RefreshToken)
+        .where(
+            RefreshToken.user_id == user_id,
+            RefreshToken.is_revoked == False,  # noqa: E712
+            RefreshToken.expires_at > now,
+        )
+        .order_by(RefreshToken.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def revoke_all_sessions(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> int:
+    result = await db.execute(
+        select(RefreshToken).where(
+            RefreshToken.user_id == user_id,
+            RefreshToken.is_revoked == False,  # noqa: E712
+        )
+    )
+    tokens = list(result.scalars().all())
+    for rt in tokens:
+        rt.is_revoked = True
+    _add_audit_log(
+        db,
+        actor_id=user_id,
+        resource_type="user",
+        resource_id=user_id,
+        action="logout_all",
+        ip_address=ip_address,
+        user_agent=user_agent,
+        detail=f"Revoked {len(tokens)} active session(s).",
+    )
+    await db.commit()
+    return len(tokens)

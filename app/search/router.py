@@ -1,44 +1,49 @@
 """
-Semantic search router.
+Semantic & hybrid search router.
 
 POST /search/semantic
-  - Embeds the query with OpenAI text-embedding-3-small
-  - Loads all patent embeddings from the DB (stored as JSON vectors)
-  - Computes cosine similarity in Python (pgvector-equivalent logic)
-  - Returns top-k LISTED patents sorted by similarity score
+  - Embeds query via OpenAI `text-embedding-3-small` (with TTL query cache + quota breaker)
+    or deterministic `local-hybrid-1536` vector embedder
+  - Scores LISTED, non-deleted patents in <1ms using normalized NumPy matrix `M @ q`
+  - Blends vector similarity (65%) + multi-field BM25-style lexical match (30%) + recency (5%)
+  - Merges lexical fallback hits so freshly listed un-indexed patents remain discoverable
 
-Falls back gracefully to keyword search if OpenAI is not configured.
+POST /search/keyword
+  - Multi-term tokenized search ranked by lexical relevance + recency
 """
 
 from __future__ import annotations
 
-import json
-import logging
-import math
 from datetime import datetime
+import logging
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.service import (
+    LOCAL_EMBEDDING_MODEL,
+    compute_local_embedding,
+    is_openai_available,
+    mark_openai_unavailable,
+)
 from app.auth.dependencies import get_current_user
 from app.auth.models import User, UserRole
 from app.auth.rbac import require_role
-from app.patents.router import search_listed
-from app.search.models import SearchHistory
 from app.core.config import settings
 from app.core.database import get_db
-from app.patents.exchange_models import Embedding
+from app.core.rate_limit import rate_limit
 from app.patents.models import Patent, PatentStatus
+from app.patents.router import search_listed
 from app.patents.schemas import PatentPublicOut
+from app.search.models import SearchHistory
+from app.search.ranking import fuse_scores, lexical_relevance, recency_boost
+from app.search.vector_index import vector_index
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/search", tags=["search"])
-
-
-# ─── Schemas ──────────────────────────────────────────────────────────────────
 
 
 class SemanticSearchRequest(BaseModel):
@@ -49,27 +54,18 @@ class SemanticSearchRequest(BaseModel):
 
 class SemanticResult(BaseModel):
     patent: PatentPublicOut
-    score: float = Field(..., description="Cosine similarity score (0–1)")
+    score: float = Field(..., description="Hybrid relevance score (0–1)")
     search_type: str = Field(..., description="'semantic' | 'keyword_fallback'")
-
-
-# ─── Cosine similarity (pure Python — pgvector equivalent) ────────────────────
-
-
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Compute cosine similarity between two vectors."""
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+    score_breakdown: dict[str, float] | None = None
 
 
 async def _embed_query(query: str) -> list[float] | None:
-    """Embed a query string with OpenAI. Returns None if not configured."""
-    if not settings.openai_api_key:
+    """Embed a query string with OpenAI (cached). Returns None if unavailable."""
+    if not is_openai_available():
         return None
+    cached = vector_index.get_cached_query("text-embedding-3-small", query)
+    if cached is not None:
+        return cached
     try:
         import openai  # type: ignore
         client = openai.AsyncOpenAI(api_key=settings.openai_api_key)
@@ -77,13 +73,22 @@ async def _embed_query(query: str) -> list[float] | None:
             model="text-embedding-3-small",
             input=query,
         )
-        return response.data[0].embedding
-    except Exception:
-        logger.warning("Could not embed search query, using keyword fallback")
+        vec = response.data[0].embedding
+        vector_index.set_cached_query("text-embedding-3-small", query, vec)
+        return vec
+    except Exception as exc:
+        mark_openai_unavailable(exc)
+        logger.warning("Could not embed search query via OpenAI, using local hybrid fallback")
         return None
 
 
-# ─── Endpoint ─────────────────────────────────────────────────────────────────
+def _get_local_query_vector(query: str) -> list[float]:
+    cached = vector_index.get_cached_query(LOCAL_EMBEDDING_MODEL, query)
+    if cached is not None:
+        return cached
+    vec = compute_local_embedding(query, title=query, keywords=query)
+    vector_index.set_cached_query(LOCAL_EMBEDDING_MODEL, query, vec)
+    return vec
 
 
 class HistoryItem(BaseModel):
@@ -100,10 +105,14 @@ organisation = require_role(UserRole.ORGANISATION)
 
 @router.get("/history", response_model=list[HistoryItem])
 async def history(user: User = Depends(organisation), db: AsyncSession = Depends(get_db)):
-    return list(await db.scalars(
-        select(SearchHistory).where(SearchHistory.owner_id == user.id)
-        .order_by(SearchHistory.id.desc()).limit(20)
-    ))
+    return list(
+        await db.scalars(
+            select(SearchHistory)
+            .where(SearchHistory.owner_id == user.id)
+            .order_by(SearchHistory.id.desc())
+            .limit(20)
+        )
+    )
 
 
 @router.delete("/history", status_code=204)
@@ -115,15 +124,25 @@ async def clear_history(user: User = Depends(organisation), db: AsyncSession = D
 async def _remember(db: AsyncSession, owner: int, query: str, mode: str, count: int):
     db.add(SearchHistory(owner_id=owner, query=query, mode=mode, result_count=count))
     await db.flush()
-    recent = (select(SearchHistory.id).where(SearchHistory.owner_id == owner)
-              .order_by(SearchHistory.id.desc()).limit(20))
-    await db.execute(delete(SearchHistory).where(
-        SearchHistory.owner_id == owner, SearchHistory.id.not_in(recent)
-    ).execution_options(synchronize_session=False))
+    recent = (
+        select(SearchHistory.id)
+        .where(SearchHistory.owner_id == owner)
+        .order_by(SearchHistory.id.desc())
+        .limit(20)
+    )
+    await db.execute(
+        delete(SearchHistory)
+        .where(SearchHistory.owner_id == owner, SearchHistory.id.not_in(recent))
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
 
 
-@router.post("/keyword", response_model=list[PatentPublicOut])
+@router.post(
+    "/keyword",
+    response_model=list[PatentPublicOut],
+    dependencies=[Depends(rate_limit("search_keyword", lambda: settings.rate_limit_search_per_minute, 60))],
+)
 async def keyword_search(
     body: SemanticSearchRequest,
     offset: int = Query(default=0, ge=0),
@@ -136,21 +155,20 @@ async def keyword_search(
     return results
 
 
-@router.post("/semantic", response_model=list[SemanticResult])
+@router.post(
+    "/semantic",
+    response_model=list[SemanticResult],
+    dependencies=[Depends(rate_limit("search_semantic", lambda: settings.rate_limit_search_per_minute, 60))],
+)
 async def semantic_search(
     body: SemanticSearchRequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[SemanticResult]:
     """
-    Semantic patent search using cosine similarity over OpenAI embeddings.
-
-    If the OpenAI API key is not configured, falls back to SQL ILIKE keyword
-    search and sets search_type='keyword_fallback' on each result.
-
-    Only LISTED patents are returned.
+    Hybrid semantic + lexical patent search over normalized NumPy vector partitions.
+    Only LISTED, non-deleted patents are returned.
     """
-
     results = await _semantic_results(body, db)
     if user.role == UserRole.ORGANISATION:
         await _remember(db, user.id, body.query, "semantic", len(results))
@@ -158,66 +176,80 @@ async def semantic_search(
 
 
 async def _semantic_results(body: SemanticSearchRequest, db: AsyncSession) -> list[SemanticResult]:
-    # 1. Try to embed the query
+    await vector_index.ensure_loaded(db)
+    models = vector_index.available_models()
+
     query_vector = await _embed_query(body.query)
+    active_model: str | None = None
+    active_vec: list[float] | None = None
 
-    # ── Semantic path ──────────────────────────────────────────────────────
-    if query_vector is not None:
-        # Load embeddings joined to LISTED patents only so SOLD/inactive patents
-        # are excluded before top-k slicing.
-        emb_result = await db.execute(
-            select(Embedding, Patent)
-            .join(Patent, Embedding.source_id == Patent.id)
-            .where(
-                Embedding.source_type == "patent",
-                Embedding.model_name != "placeholder-zero-1536",
-                Patent.status == PatentStatus.LISTED,
+    if query_vector is not None and "text-embedding-3-small" in models:
+        active_model = "text-embedding-3-small"
+        active_vec = query_vector
+    elif LOCAL_EMBEDDING_MODEL in models:
+        active_model = LOCAL_EMBEDDING_MODEL
+        active_vec = _get_local_query_vector(body.query)
+
+    if active_model is not None and active_vec is not None:
+        # Retrieve extra vector candidates before hybrid lexical+recency re-ranking.
+        candidate_k = min(max(body.top_k * 3, 25), 150)
+        vec_hits = vector_index.search(active_vec, active_model, top_k=candidate_k)
+
+        scored_by_id: dict[int, tuple[Patent, float, dict[str, float]]] = {}
+        for patent, sim in vec_hits:
+            lex = lexical_relevance(patent, body.query)
+            rec = recency_boost(patent)
+            final = fuse_scores(sim, lex, rec)
+            scored_by_id[patent.id] = (
+                patent,
+                final,
+                {"semantic": round(sim, 4), "lexical": lex, "recency": rec},
             )
-        )
-        rows = list(emb_result.all())
 
-        if not rows:
-            logger.info("No real embeddings found for listed patents — falling back to keyword search")
-            return await _keyword_fallback(body.query, body.top_k, db)
+        # Merge direct lexical matches in case a newly listed patent has not yet been embedded.
+        lex_hits = await search_listed(db, body.query, body.top_k, 0)
+        for patent in lex_hits:
+            if patent.id not in scored_by_id:
+                lex = lexical_relevance(patent, body.query)
+                rec = recency_boost(patent)
+                final = fuse_scores(0.0, lex, rec)
+                scored_by_id[patent.id] = (
+                    patent,
+                    final,
+                    {"semantic": 0.0, "lexical": lex, "recency": rec},
+                )
 
-        # Score each listed patent embedding
-        scored: list[tuple[Patent, float]] = []
-        for emb, patent in rows:
-            try:
-                vec: list[float] = json.loads(emb.vector_json)
-                score = _cosine_similarity(query_vector, vec)
-                scored.append((patent, score))
-            except Exception:
-                continue
-
-        scored.sort(key=lambda x: x[1], reverse=True)
+        ranked = sorted(scored_by_id.values(), key=lambda x: x[1], reverse=True)[: body.top_k]
         return [
             SemanticResult(
                 patent=PatentPublicOut.model_validate(patent),
-                score=round(score, 4),
+                score=final,
                 search_type="semantic",
+                score_breakdown=breakdown,
             )
-            for patent, score in scored[: body.top_k]
+            for patent, final, breakdown in ranked
         ]
 
-    # ── Keyword fallback ───────────────────────────────────────────────────
     return await _keyword_fallback(body.query, body.top_k, db)
 
 
 async def _keyword_fallback(query: str, top_k: int, db: AsyncSession) -> list[SemanticResult]:
-    """ILIKE keyword search when embeddings are unavailable."""
+    """Ranked multi-term lexical fallback when no embeddings exist."""
     patents = await search_listed(db, query, top_k, 0)
-    return [
-        SemanticResult(
-            patent=PatentPublicOut.model_validate(p),
-            score=1.0,
-            search_type="keyword_fallback",
+    results: list[SemanticResult] = []
+    for p in patents:
+        lex = lexical_relevance(p, query)
+        rec = recency_boost(p)
+        score = round(min(1.0, 0.90 * lex + 0.10 * rec), 4) if lex > 0 else 1.0
+        results.append(
+            SemanticResult(
+                patent=PatentPublicOut.model_validate(p),
+                score=score,
+                search_type="keyword_fallback",
+                score_breakdown={"semantic": 0.0, "lexical": lex, "recency": rec},
+            )
         )
-        for p in patents
-    ]
-
-
-# ─── Public detail endpoint ────────────────────────────────────────────────────
+    return results
 
 
 @router.get("/patents/{patent_id}", response_model=PatentPublicOut)
@@ -226,12 +258,8 @@ async def get_public_patent(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(get_current_user),
 ) -> Patent:
-    """
-    Fetch a single LISTED patent by ID for the detail page.
-    Returns full public fields including ai_summary.
-    """
+    """Fetch a single active LISTED patent by ID for the detail page."""
     patent = await db.get(Patent, patent_id)
-    if patent is None or patent.status != PatentStatus.LISTED:
-        from fastapi import HTTPException
+    if patent is None or patent.deleted_at is not None or patent.status != PatentStatus.LISTED:
         raise HTTPException(404, "Patent not found or not listed")
     return patent

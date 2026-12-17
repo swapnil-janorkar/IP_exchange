@@ -51,6 +51,7 @@ from app.patents.exchange_schemas import (
     ESignRequestOut,
 )
 from app.patents.models import Patent, PatentStatus
+from app.search.vector_index import vector_index
 from app.verification.dependencies import require_admin
 
 admin_router = APIRouter(prefix="/admin", tags=["admin-esign"])
@@ -169,7 +170,7 @@ async def admin_create_esign(
         )
 
     doc = await db.get(Document, body.document_id)
-    if doc is None or doc.deal_id != deal.id:
+    if doc is None or doc.deleted_at is not None or doc.deal_id != deal.id:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,
             "Document not found or not attached to this deal.",
@@ -470,6 +471,7 @@ async def admin_complete_deal(
     await notify_deal(db, deal, "deal_completed", _admin.id)
     await db.commit()
     await db.refresh(deal)
+    vector_index.remove_patent(patent.id)
 
     nda = await get_nda_document(db, deal.id)
     signer_ids = await get_nda_signer_ids(db, deal.id, nda.id) if nda is not None else set()

@@ -28,6 +28,14 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
     cookie_secure: bool = False  # True in production (HTTPS only)
 
+    # --- Security & Rate Limiting ---
+    rate_limit_enabled: bool = True
+    rate_limit_auth_per_minute: int = 15
+    rate_limit_search_per_minute: int = 60
+    rate_limit_ai_per_minute: int = 20
+    default_share_link_minutes: int = 15
+    max_share_link_minutes: int = 1440
+
     # Notifications. Leaving the host unset enables inbox-only delivery.
     smtp_host: str | None = None
     smtp_port: int = 587

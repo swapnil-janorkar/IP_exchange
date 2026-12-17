@@ -64,6 +64,8 @@ class DocumentOut(BaseModel):
     storage_url: str
     mime_type: str
     size_bytes: int
+    access_expires_at: datetime | None = None
+    deleted_at: datetime | None = None
     created_at: datetime
 
 
@@ -127,6 +129,25 @@ class DealDocumentOut(BaseModel):
     size_bytes: int
     created_at: datetime
     download_url: str
+    access_expires_at: datetime | None = None
+    is_expired: bool = False
+    deleted_at: datetime | None = None
+
+
+class DocumentAccessUpdate(BaseModel):
+    expires_in_hours: int | None = Field(
+        default=None,
+        ge=1,
+        le=8760,
+        description="Hours from now until access expires; null removes expiry",
+    )
+
+
+class DocumentShareLinkOut(BaseModel):
+    token: str
+    share_url: str
+    expires_at: datetime
+    document_id: int
 
 
 class DealDetailOut(DealSummaryOut):
